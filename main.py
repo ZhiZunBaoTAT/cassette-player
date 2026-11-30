@@ -25,7 +25,7 @@ from scipy.fft import rfft
 from pydub import AudioSegment
 
 from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QFileDialog
-from PyQt6.QtCore    import Qt, QTimer, QRectF, QPointF, QUrl, QSettings, QEasingCurve
+from PyQt6.QtCore    import Qt, QTimer, QRectF, QPointF, QUrl, QSettings, QEasingCurve, QEvent
 from PyQt6.QtGui     import (QPainter, QColor, QBrush, QPen, QFont,
                               QLinearGradient, QPainterPath,
                               QPixmap, QImage, QBitmap)
@@ -338,7 +338,6 @@ class CassettePlayer(QWidget):
 
         # ── 可视化 ──
         self._viz_style       = int(self._settings.value("viz_style", 0))
-        self._viz_erase_pending = False   # 风格切换后首帧跳过绘制，确保干净过渡
 
         # ── 频谱柱 ──
         self._bar_count   = 60
@@ -434,6 +433,13 @@ class CassettePlayer(QWidget):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+
+    def repaint_clean(self):
+        """窗口失焦后重新激活时调用：立刻用当前帧整幅覆写。
+        macOS 切走窗口时可能缓存了含旧效果的画面，切回来若动画定时器
+        恰好被节流，就会短暂显示缓存的旧帧（残影）。这里主动 repaint 一次，
+        用 Source 覆写强制刷新为当前状态。"""
+        self.repaint()
 
     def _reel_center_y(self):
         w  = self.width(); s = w / 680
@@ -594,9 +600,9 @@ class CassettePlayer(QWidget):
     # ════════════════════════════════════════════════════════
 
     def paintEvent(self, event):
-        """离屏 QPixmap → 两步 CompositionMode_Source 覆写：
-        1) 先填不透明黑色——阻止 CoreGraphics 因"源和目标皆透明"跳过合成
-        2) 再覆写 pixmap——透明区域恢复透明，机身恢复半透明"""
+        """离屏 QPixmap → CompositionMode_Source 覆写。
+        pixmap 底色用 alpha=1 而非 0——视觉等同透明但 CoreGraphics
+        不会因 alpha=0 跳过合成，每帧像素都被强制替换。"""
         w, h = self.width(), self.height()
         s    = w / 680
         mg   = int(18 * s)
@@ -614,7 +620,11 @@ class CassettePlayer(QWidget):
         body = QPainterPath()
         body.addRoundedRect(QRectF(mg, mg, bw, bh), 22, 22)
 
-        p.fillPath(body, QColor(55, 60, 72, 115))
+        # 机身底必须完全不透明（alpha=255）：macOS 透明窗口上，半透明像素
+        # 用 Source 覆写时不会完整替换 backing store，旧效果（如脉冲圆环）
+        # 会逐帧累积成灰色残影。整体半透明改由 MainWindow.setWindowOpacity()
+        # 在 WindowServer 层实现，既保留通透观感又不污染 backing store。
+        p.fillPath(body, QColor(55, 60, 72, 255))
         p.setPen(QPen(QColor(170, 180, 200, 150), 2)); p.drawPath(body)
 
         p2 = QPainterPath()
@@ -659,14 +669,20 @@ class CassettePlayer(QWidget):
         p.restore()
         p.end()
 
-        # ── 两步覆写 ──
+        # ── 先清空 widget 为全透明，再整幅绘制新帧 ──
+        # 关键：绝不能用 fillRect(不透明黑) 打底。macOS 透明窗口上那层黑
+        # 在切换效果时擦不掉，会作为"深色残影"留在旧效果画过的位置
+        # （白底看得见、黑底看不见，正是它的特征）。
+        # Clear 模式直接把目标像素清零为全透明，不依赖源 alpha，
+        # 因此不会留下任何底色；随后 Source 覆写把新帧的每个像素
+        # （含半透明机身与透明区）原样替换上去。
         real = QPainter(self)
-        # 第 1 步：填不透明黑，强制 CoreGraphics 确认目标非透明
+        real.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        real.fillRect(self.rect(), QColor(0, 0, 0, 0))
         real.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        real.fillRect(self.rect(), QColor(0, 0, 0, 255))
-        # 第 2 步：用 pixmap 覆写（透明像素恢复透明）
         real.drawPixmap(0, 0, pix)
         real.end()
+
     # ──────────────────────────────────────────────────────────
     #  机身四边斜面高光/阴影
     # ──────────────────────────────────────────────────────────
@@ -1213,12 +1229,7 @@ class CassettePlayer(QWidget):
                           min(255,int((bf+cm)*255)))
 
     def _draw_spectrum(self, p, sx, ex, base_y, max_h, s):
-        # ── 风格切换后首帧：跳过绘制，给状态一个"干净帧"过渡 ──
-        if self._viz_erase_pending:
-            self._viz_erase_pending = False
-            return
-
-        # 空风格：什么都不画
+        # 空风格：什么都不画（Source 覆写会负责清掉旧画面）
         if self._viz_style < 0:
             return
 
@@ -1482,12 +1493,15 @@ class CassettePlayer(QWidget):
     def _cycle_viz(self):
         # -1(空) → 0 → 1 → ... → 6 → -1(空)，循环 8 档
         self._viz_style = -1 if self._viz_style >= 6 else self._viz_style + 1
-        # ── 风格切换：重置风格专属状态，防止"残影"（状态残留）──
-        self._viz_erase_pending = True   # 通知下一帧做清理
+        # 关键：必须用 repaint() 而不是 update()。
+        # update() 只把 widget 加入重绘队列、由 Qt 合并脏区域，切换效果这一帧
+        # 旧效果画过的位置可能不被判定为脏 → backing store 里的旧像素没被覆盖，
+        # 表现为"上一个可视化效果的深色残影"（白底看得见、黑底看不见）。
+        # repaint() 同步整幅重绘，强制每个像素都用新帧覆写，彻底消除残影。
         self._particles = []             # 清除粒子位置缓存
         if hasattr(self, '_ptw'):
             del self._ptw                # 强制下次重建粒子
-        self.update()
+        self.repaint()
 
     def _toggle_mute(self):
         self.audio.toggle_mute(); self.update()
@@ -1743,6 +1757,10 @@ class MainWindow(QMainWindow):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setStyleSheet("background: transparent;")
+        # 窗口级半透明：由 macOS WindowServer 合成，不写入 backing store，
+        # 因此不会造成切换效果时的灰色残影。机身本体已改为不透明绘制，
+        # 通透观感靠这一层实现。数值可在设置里按需调整。
+        self.setWindowOpacity(0.70)
         self.player = CassettePlayer()
         self.setCentralWidget(self.player)
         self._updateMask()
@@ -1750,6 +1768,71 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._updateMask()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._configure_native_transparency()
+
+    def changeEvent(self, event):
+        """窗口从后台切回时，强制刷新 NSWindow 的 layer + 重绘 widget。
+        macOS 会缓存 layer 内容，切回瞬间若 layer 未失效，会显示旧帧残影。"""
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.WindowActivate,
+                            QEvent.Type.Show):
+            self._invalidate_layer()
+            self.player.repaint_clean()
+            # 延后一帧再刷一次：激活动画结束后 layer 可能又被系统重设
+            QTimer.singleShot(80, self._invalidate_layer)
+            QTimer.singleShot(80, self.player.repaint_clean)
+
+    def _invalidate_layer(self):
+        """强制 NSWindow contentView 的 CALayer 标记重绘，丢弃缓存帧。"""
+        try:
+            import objc
+            from ctypes import c_void_p
+            win_id = int(self.winId())
+            ns_view = objc.objc_object(c_void_p=win_id)
+            ns_window = ns_view.window()
+            if ns_window is None:
+                return
+            cv = ns_window.contentView()
+            if cv is None:
+                return
+            layer = cv.layer()
+            if layer is not None:
+                layer.setNeedsDisplay()          # 整层失效
+            cv.setNeedsDisplay_(True)            # view 也标记重绘
+            ns_window.setViewsNeedDisplay_(True) # 窗口级：递归所有子视图
+        except Exception as e:
+            print(f"[LayerInvalidate] {e}")
+
+    def _configure_native_transparency(self):
+        """通过 AppKit 配置 NSWindow 原生透明——从 macOS 底层绕过 Qt 的 bug。"""
+        try:
+            import objc
+            from ctypes import c_void_p
+            from AppKit import NSColor
+
+            win_id = int(self.winId())
+            ns_view = objc.objc_object(c_void_p=win_id)
+            ns_window = ns_view.window()
+            if ns_window is None:
+                print("[NativeTransparency] could not get NSWindow")
+                return
+
+            ns_window.setOpaque_(False)
+            ns_window.setBackgroundColor_(NSColor.clearColor())
+            ns_window.setHasShadow_(True)
+
+            # content view layer 透明
+            content_view = ns_window.contentView()
+            content_view.setWantsLayer_(True)
+            ns_layer = content_view.layer()
+            if ns_layer is not None:
+                ns_layer.setOpaque_(False)
+
+        except Exception as e:
+            print(f"[NativeTransparency] {e}")
 
     def _updateMask(self):
         """创建圆角矩形位图蒙版，裁剪窗口为磁带机身形状"""

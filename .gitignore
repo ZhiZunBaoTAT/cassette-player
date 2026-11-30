@@ -13,3 +13,6 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local backup copies (debug snapshots, not part of the project)
+*.bak-before-*
