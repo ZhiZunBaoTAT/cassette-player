@@ -620,11 +620,10 @@ class CassettePlayer(QWidget):
         body = QPainterPath()
         body.addRoundedRect(QRectF(mg, mg, bw, bh), 22, 22)
 
-        # 机身底必须完全不透明（alpha=255）：macOS 透明窗口上，半透明像素
-        # 用 Source 覆写时不会完整替换 backing store，旧效果（如脉冲圆环）
-        # 会逐帧累积成灰色残影。整体半透明改由 MainWindow.setWindowOpacity()
-        # 在 WindowServer 层实现，既保留通透观感又不污染 backing store。
-        p.fillPath(body, QColor(55, 60, 72, 255))
+        # 机身底不在此处绘制——由 MainWindow 插入的 AppKit NSVisualEffectView
+        # （毛玻璃）+ 深色 overlay 在 Qt backing store 之下提供。透明完全由
+        # WindowServer 合成，Qt 层只画不透明前景，从根本上杜绝半透明像素累积
+        # 造成的切换残影。这里只保留机身边框描边。
         p.setPen(QPen(QColor(170, 180, 200, 150), 2)); p.drawPath(body)
 
         p2 = QPainterPath()
@@ -1757,10 +1756,11 @@ class MainWindow(QMainWindow):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setStyleSheet("background: transparent;")
-        # 窗口级半透明：由 macOS WindowServer 合成，不写入 backing store，
-        # 因此不会造成切换效果时的灰色残影。机身本体已改为不透明绘制，
-        # 通透观感靠这一层实现。数值可在设置里按需调整。
-        self.setWindowOpacity(0.70)
+        # 窗口保持不透明——透明与毛玻璃完全交给 AppKit 的 NSVisualEffectView
+        # （在 showEvent 中安装）。它位于 Qt backing store 之下，由 WindowServer
+        # 实时合成，前景不掺任何半透明像素，因此切换效果零残影。
+        self.setWindowOpacity(1.0)
+        self._appkit_layers = None   # (effectView, overlayView) 引用，防重复安装
         self.player = CassettePlayer()
         self.setCentralWidget(self.player)
         self._updateMask()
@@ -1768,10 +1768,12 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._updateMask()
+        self._sync_appkit_frames()
 
     def showEvent(self, event):
         super().showEvent(event)
         self._configure_native_transparency()
+        self._install_appkit_layers()
 
     def changeEvent(self, event):
         """窗口从后台切回时，强制刷新 NSWindow 的 layer + 重绘 widget。
@@ -1805,6 +1807,76 @@ class MainWindow(QMainWindow):
             ns_window.setViewsNeedDisplay_(True) # 窗口级：递归所有子视图
         except Exception as e:
             print(f"[LayerInvalidate] {e}")
+
+    def _install_appkit_layers(self):
+        """在 QNSView 下方插入两层 AppKit 原生视图，提供毛玻璃机身背景。
+
+        层级（自下而上）：NSVisualEffectView（毛玻璃）→ 深色 overlay
+        → QNSView（Qt 前景绘制）。透明由 WindowServer 实时合成，
+        不写入 Qt backing store，因此切换可视化效果零残影。
+
+        只在 showEvent 里安装一次；QNSView 的 superview（NSNextStepFrame）
+        才是正确的插入容器——QNSView 本身就是 contentView，无法往它
+        "下面"再插子视图。
+        """
+        if self._appkit_layers is not None:
+            return
+        try:
+            import objc
+            from ctypes import c_void_p
+            from AppKit import (
+                NSVisualEffectView, NSVisualEffectMaterialHUDWindow,
+                NSVisualEffectBlendingModeBehindWindow,
+                NSVisualEffectStateActive, NSWindowBelow, NSWindowAbove,
+                NSView, NSColor,
+            )
+
+            qt_view = objc.objc_object(c_void_p=int(self.winId()))
+            container = qt_view.superview()          # NSNextStepFrame
+            if container is None:
+                print("[AppKit] QNSView 无 superview，跳过毛玻璃安装")
+                return
+            frame = qt_view.frame()
+
+            # 层 1：毛玻璃（采样窗口背后的壁纸实时模糊）
+            effect = NSVisualEffectView.alloc().initWithFrame_(frame)
+            effect.setMaterial_(NSVisualEffectMaterialHUDWindow)
+            effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
+            effect.setState_(NSVisualEffectStateActive)
+            effect.setWantsLayer_(True)
+            container.addSubview_positioned_relativeTo_(effect, NSWindowBelow, qt_view)
+
+            # 层 2：深色半透明 overlay——叠出"深色磁带机"质感，
+            # 同时保留毛玻璃透出的壁纸色彩。同样在 Qt 层之外，不产生残影。
+            overlay = NSView.alloc().initWithFrame_(frame)
+            overlay.setWantsLayer_(True)
+            overlay.setBackgroundColor_(
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(0.13, 0.15, 0.19, 0.58))
+
+            container.addSubview_positioned_relativeTo_(overlay, NSWindowAbove, effect)
+
+            self._appkit_layers = (effect, overlay, container)
+            print(f"[AppKit] 毛玻璃已安装，视图层级: "
+                  f"{[v.className() for v in container.subviews()]}")
+
+        except Exception as e:
+            print(f"[AppKit] 毛玻璃安装失败，回退到原透明方案: {e}")
+            self._appkit_layers = None
+
+    def _sync_appkit_frames(self):
+        """窗口 resize 时同步 AppKit 层的 frame，避免毛玻璃尺寸错位。"""
+        if not self._appkit_layers:
+            return
+        try:
+            effect, overlay, _ = self._appkit_layers
+            import objc
+            from ctypes import c_void_p
+            qt_view = objc.objc_object(c_void_p=int(self.winId()))
+            frame = qt_view.frame()
+            effect.setFrame_(frame)
+            overlay.setFrame_(frame)
+        except Exception as e:
+            print(f"[AppKit] frame 同步失败: {e}")
 
     def _configure_native_transparency(self):
         """通过 AppKit 配置 NSWindow 原生透明——从 macOS 底层绕过 Qt 的 bug。"""
