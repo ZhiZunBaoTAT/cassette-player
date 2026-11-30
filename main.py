@@ -1142,7 +1142,8 @@ class CassettePlayer(QWidget):
             sec = ms//1000; return f"{sec//60:02d}:{sec%60:02d}"
 
         p.setFont(QFont("Consolas", max(9,int(12*s))))
-        p.setPen(QColor(200,200,200,160))
+        # 浅色壁纸上用深色文字，保证透明机身里时间仍可读
+        p.setPen(QColor(45, 50, 58, 235))
         p.drawText(QRectF(wsx-int(70*s), prog_y-int(12*s), int(65*s), int(20*s)),
                    Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter, _fmt(pos_ms))
         p.drawText(QRectF(wex+int(5*s), prog_y-int(12*s), int(65*s), int(20*s)),
@@ -1319,19 +1320,25 @@ class CassettePlayer(QWidget):
         rings=[(0.25*mr,bass,self._bar_color(0,0.8,n)),
                (0.55*mr,mid,self._bar_color(n//3,0.7,n)),
                (0.85*mr,high,self._bar_color(n*2//3,0.6,n))]
-        p.setPen(Qt.PenStyle.NoPen)
+        # 【残影修复】透明窗口上半透明填充(alpha 15/40/120)无法被
+        # Clear 真正清除，会累积成灰色同心圆残影。改为只画不透明
+        # 描边圆环，不用任何半透明填充——Source 覆写能彻底擦干净。
         for br,energy,color in rings:
             r=max(6,int(br+energy*mr*0.35))
-            p.setBrush(QColor(color.red(),color.green(),color.blue(),15))
-            p.drawEllipse(QPointF(cx,cy),r+16,r+16)
-            p.setBrush(QColor(color.red(),color.green(),color.blue(),40))
-            p.drawEllipse(QPointF(cx,cy),r+8,r+8)
-            p.setPen(QPen(QColor(color.red(),color.green(),color.blue(),max(80,color.alpha())),max(2.0,3.0*s)))
-            p.setBrush(Qt.BrushStyle.NoBrush); p.drawEllipse(QPointF(cx,cy),r,r)
-            p.setPen(Qt.PenStyle.NoPen)
+            # 只用不透明描边，颜色压深一点保证清晰壁纸上看得见
+            p.setPen(QPen(QColor(
+                min(255,int(color.red()*0.75)),
+                min(255,int(color.green()*0.75)),
+                min(255,int(color.blue()*0.75)), 255), max(2.0,2.8*s)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx,cy),r,r)
         dc=self._bar_color(0,bass,1)
-        p.setBrush(QColor(dc.red(),dc.green(),dc.blue(),int(120+bass*135)))
-        p.drawEllipse(QPointF(cx,cy),max(1,int(2+bass*4)),max(1,int(2+bass*4)))
+        # 中心点也改成不透明
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(
+            min(255,int(dc.red()*0.8)), min(255,int(dc.green()*0.8)),
+            min(255,int(dc.blue()*0.8)), 255))
+        p.drawEllipse(QPointF(cx,cy),max(2,int(3+bass*4)),max(2,int(3+bass*4)))
 
     def _draw_tape_ripple(self, p, sx, ex, base_y, max_h, s, n, tw):
         cy=base_y-max_h*0.5; amp=max_h*0.38; num_lines=5; gap=max_h*0.16
@@ -1501,6 +1508,13 @@ class CassettePlayer(QWidget):
         if hasattr(self, '_ptw'):
             del self._ptw                # 强制下次重建粒子
         self.repaint()
+        # 【残影终局修复】透明窗口上，Qt 重绘了 backing store，但 WindowServer
+        # 的合成 surface 仍缓存着旧帧，旧效果的半透明像素就留在屏幕上。
+        # 实测 resize(±1px) 或 hide/show 会强制重建 surface、丢弃缓存。
+        # 这里在切换完成后异步做一次微型 resize，彻底清掉缓存残影。
+        win = self.window()
+        if win is not None and hasattr(win, 'invalidate_surface'):
+            win.invalidate_surface()
 
     def _toggle_mute(self):
         self.audio.toggle_mute(); self.update()
@@ -1761,6 +1775,7 @@ class MainWindow(QMainWindow):
         # 实时合成，前景不掺任何半透明像素，因此切换效果零残影。
         self.setWindowOpacity(1.0)
         self._appkit_layers = None   # (effectView, overlayView) 引用，防重复安装
+        self._surf_invalidating = False  # 防止 surface 重建时递归
         self.player = CassettePlayer()
         self.setCentralWidget(self.player)
         self._updateMask()
@@ -1783,6 +1798,7 @@ class MainWindow(QMainWindow):
                             QEvent.Type.Show):
             self._invalidate_layer()
             self.player.repaint_clean()
+            self.invalidate_surface()   # 重建合成 surface，丢弃缓存残影
             # 延后一帧再刷一次：激活动画结束后 layer 可能又被系统重设
             QTimer.singleShot(80, self._invalidate_layer)
             QTimer.singleShot(80, self.player.repaint_clean)
@@ -1808,6 +1824,32 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"[LayerInvalidate] {e}")
 
+    # ── AppKit 层与机身几何对齐的辅助方法 ──────────────────
+
+    def _body_radius(self):
+        """与 paintEvent / _updateMask 一致的机身圆角半径（随窗口缩放）。"""
+        return 22.0 * (self.width() / 680.0)
+
+    def _body_frame(self, qt_view):
+        """返回磁带机身在 AppKit 坐标系中的 NSRect。
+
+        Qt 机身内缩 mg = 18*s，尺寸 bw x bh；AppKit 原点在左下，
+        由于机身上下边距相等，y 仍为 mg，不需要翻转。
+        """
+        from Foundation import NSMakeRect
+        w, h = self.width(), self.height()
+        s  = w / 680.0
+        mg = 18 * s
+        return NSMakeRect(mg, mg, w - 2 * mg, h - 2 * mg)
+
+    @staticmethod
+    def _round_layer(view, radius):
+        """让 AppKit 视图按机身圆角裁剪，杜绝圆角外的直角残留。"""
+        layer = view.layer()
+        if layer is not None:
+            layer.setCornerRadius_(radius)
+            layer.setMasksToBounds_(True)
+
     def _install_appkit_layers(self):
         """在 QNSView 下方插入两层 AppKit 原生视图，提供毛玻璃机身背景。
 
@@ -1830,28 +1872,49 @@ class MainWindow(QMainWindow):
                 NSVisualEffectStateActive, NSWindowBelow, NSWindowAbove,
                 NSView, NSColor,
             )
+            # 最透的窗口背景材质；老系统没有则回退到 HUDWindow
+            try:
+                from AppKit import NSVisualEffectMaterialUnderWindowBackground
+                material = NSVisualEffectMaterialUnderWindowBackground
+            except ImportError:
+                material = NSVisualEffectMaterialHUDWindow
 
             qt_view = objc.objc_object(c_void_p=int(self.winId()))
             container = qt_view.superview()          # NSNextStepFrame
             if container is None:
                 print("[AppKit] QNSView 无 superview，跳过毛玻璃安装")
                 return
-            frame = qt_view.frame()
+
+            # 关键：AppKit 层必须与 Qt 绘制的磁带机身严格对齐。
+            # 旧实现用 qt_view.frame() 铺满整个窗口矩形，四角是直角，
+            # 于是圆角机身的四个圆角之外露出灰色直角——正是"四个尖角"。
+            # 现在改为内缩 mg 的机身矩形，并给 CALayer 加同样的圆角裁剪。
+            frame  = self._body_frame(qt_view)
+            radius = self._body_radius()
 
             # 层 1：毛玻璃（采样窗口背后的壁纸实时模糊）
+            # 材质选 UnderWindowBackground——这是系统为窗口背景设计的
+            # 最透材质。HUDWindow 会把壁纸压成深蓝灰（不透明感的真正来源），
+            # 换这个后壁纸几乎完整透出。
             effect = NSVisualEffectView.alloc().initWithFrame_(frame)
-            effect.setMaterial_(NSVisualEffectMaterialHUDWindow)
+            effect.setMaterial_(material)
             effect.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
             effect.setState_(NSVisualEffectStateActive)
             effect.setWantsLayer_(True)
+            self._round_layer(effect, radius)
+            # 峰哥要"完全透明"——壁纸 100% 清晰，不要玻璃模糊层。
+            # 保留视图实例但隐藏它：图层结构与圆角裁剪仍在，需要时
+            # 把 setHidden_(False) 改回即可恢复毛玻璃。
+            effect.setHidden_(True)
             container.addSubview_positioned_relativeTo_(effect, NSWindowBelow, qt_view)
 
-            # 层 2：深色半透明 overlay——叠出"深色磁带机"质感，
-            # 同时保留毛玻璃透出的壁纸色彩。同样在 Qt 层之外，不产生残影。
+            # 层 2：完全透明，不再叠加任何遮罩——峰哥要的就是诊断时
+            # "一闪而过"的那个最透效果（壁纸几乎完整透出）。
+            # 保留这层 NSView 只为维持图层结构与圆角裁剪，背景设为 clear。
             overlay = NSView.alloc().initWithFrame_(frame)
             overlay.setWantsLayer_(True)
-            overlay.setBackgroundColor_(
-                NSColor.colorWithCalibratedRed_green_blue_alpha_(0.13, 0.15, 0.19, 0.58))
+            self._round_layer(overlay, radius)
+            overlay.setBackgroundColor_(NSColor.clearColor())
 
             container.addSubview_positioned_relativeTo_(overlay, NSWindowAbove, effect)
 
@@ -1863,6 +1926,32 @@ class MainWindow(QMainWindow):
             print(f"[AppKit] 毛玻璃安装失败，回退到原透明方案: {e}")
             self._appkit_layers = None
 
+    def invalidate_surface(self):
+        """强制重建 WindowServer 合成 surface，丢弃旧帧缓存。
+
+        透明窗口上 Qt repaint 只更新 backing store，屏幕合成层仍显示
+        旧效果的半透明残影。resize ±1px 会触发 surface 重建，是实测
+        唯一能彻底清掉残影的方法（hide/show 也行但会闪）。
+        """
+        QTimer.singleShot(0, self._do_invalidate_surface)
+
+    def _do_invalidate_surface(self):
+        if self._surf_invalidating:
+            return
+        self._surf_invalidating = True
+        w, h = self.width(), self.height()
+        try:
+            self.resize(w + 1, h)
+            self.resize(w, h)
+        finally:
+            self._surf_invalidating = False
+        # resize 会用旧 backing store 填充新 surface；必须在其 resizeEvent
+        # / setMask 全部处理完后（下一事件循环）再重绘当前帧，否则屏幕
+        # 会停留在「上一帧」——正是用户看到的上一帧残留。
+        # 同步 repaint 无效（会被随后到来的 resizeEvent 覆盖成空画面），
+        # 所以延迟到 0ms 之后。
+        QTimer.singleShot(0, self.player.repaint)
+
     def _sync_appkit_frames(self):
         """窗口 resize 时同步 AppKit 层的 frame，避免毛玻璃尺寸错位。"""
         if not self._appkit_layers:
@@ -1872,9 +1961,10 @@ class MainWindow(QMainWindow):
             import objc
             from ctypes import c_void_p
             qt_view = objc.objc_object(c_void_p=int(self.winId()))
-            frame = qt_view.frame()
-            effect.setFrame_(frame)
-            overlay.setFrame_(frame)
+            frame  = self._body_frame(qt_view)
+            radius = self._body_radius()
+            effect.setFrame_(frame);  self._round_layer(effect, radius)
+            overlay.setFrame_(frame); self._round_layer(overlay, radius)
         except Exception as e:
             print(f"[AppKit] frame 同步失败: {e}")
 
