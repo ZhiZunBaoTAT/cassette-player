@@ -2095,19 +2095,64 @@ class CassettePlayer(QWidget):
                 p.drawRoundedRect(QRectF(bx, base_y-pk, bw, max(1.5, 1.8*s)), 1, 1)
 
     def _draw_radar(self, p, sx, ex, base_y, max_h, s, n, tw):
-        cx=(sx+ex)/2; cy=base_y-max_h/2-int(10*s)
-        mr=min(tw,max_h)/2+int(2*s); ir=mr*0.05; ast=2*math.pi/n
+        """极坐标频谱：60 根柱子摊成一圈。
+
+        原来是「从圆心拉一根线 + 尖端一个圆点」。问题在尺寸上：频谱带只有
+        max_h≈78px 高，半径被压到 39px，60 根柱子的**弧长间距**只有
+        2π·39/60 ≈ 4px，而尖端那个圆点直径是 2*(tw/n*0.55+4) ≈ 16px ——
+        四倍于间距，相邻尖端必然互相盖住，整圈糊成一个彩色色球，这就是
+        「黏在一起」。加大半径没用：再大就顶到上面的进度条。
+
+        改成按**扇区**填色：每根柱子占 360/n 度的一个楔形，外沿随能量伸缩，
+        楔形彼此严丝合缝、不会重叠。同一圈内不再有可变的"点"，稠密只是
+        纹理稠密，不会糊成团。
+        """
+        cx = (sx + ex) / 2
+        mr = min(tw, max_h) / 2 + int(3 * s)
+        cy = base_y - mr - int(6 * s)
+        ir = mr * 0.26                     # 中心留孔，给"雷达中心"一点余地
+        ast = 2 * math.pi / n
+        half = ast / 2
+
         p.setPen(Qt.PenStyle.NoPen)
+        # 盘面：一层很淡的暗盘 + 两圈刻度环。428px 宽的频谱带里这个圆只有
+        # 90px，不垫底就像一枚贴在机身上的彩色贴纸；垫上之后就成一个"表盘"。
+        p.setBrush(QColor(0, 0, 0, 16) if not _on_light_body()
+                   else QColor(40, 34, 26, 14))
+        p.drawEllipse(QPointF(cx, cy), mr, mr)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for rf in (0.36, 0.68):
+            p.setPen(QPen(_ink(26), max(1.0, 1.0 * s)))
+            p.drawEllipse(QPointF(cx, cy), mr * rf, mr * rf)
+        p.setPen(QPen(_ink(46), max(1.0, 1.0 * s)))
+        p.drawEllipse(QPointF(cx, cy), mr, mr)
+        p.setPen(Qt.PenStyle.NoPen)
+
         for i in range(n):
-            t=self._bars[i]; bl=int(ir+t*(mr-ir)); a=i*ast-math.pi/2
-            c=self._bar_color(i,t,n); ex2=cx+math.cos(a)*bl; ey2=cy+math.sin(a)*bl
-            bw_=max(1.5,tw/n*0.55)
-            p.setBrush(QColor(c.red(),c.green(),c.blue(),50))
-            p.drawEllipse(QPointF(ex2,ey2), bw_+4, bw_+4)
-            p.setPen(QPen(QColor(c.red(),c.green(),c.blue(),230), bw_))
-            p.drawLine(QPointF(cx+math.cos(a)*ir, cy+math.sin(a)*ir), QPointF(ex2,ey2))
-            p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(220,220,240,200)); p.drawEllipse(QPointF(cx,cy), 1, 1)
+            t = self._bars[i]
+            bl = ir + (mr - ir) * max(0.0, min(1.0, t))
+            # 楔形比一格略宽 6%：相邻两块轻微重叠，抗锯齿的边缘就压在
+            # 邻居的颜色上，而不是压在机身底色上 —— 否则 60 条细缝会把
+            # 整圈颜色滤成一层橙灰。
+            a0 = i * ast - math.pi / 2 - half
+            a1 = a0 + ast * 1.06
+            c = self._bar_color(i, t, n)
+            path = QPainterPath()
+            path.moveTo(cx + math.cos(a0) * ir, cy + math.sin(a0) * ir)
+            path.lineTo(cx + math.cos(a0) * bl, cy + math.sin(a0) * bl)
+            path.lineTo(cx + math.cos(a1) * bl, cy + math.sin(a1) * bl)
+            path.lineTo(cx + math.cos(a1) * ir, cy + math.sin(a1) * ir)
+            path.closeSubpath()
+            p.setBrush(QColor(c.red(), c.green(), c.blue(), 255))
+            p.drawPath(path)
+
+        # 中心留空（露出机身色），只加一圈细描边当作"轴"。
+        # 之前这里压了一枚 _ink 圆片：琥珀金/炭黑这类深墨皮肤的轴是黑的，
+        # 亮墨皮肤又是奶白的，同一个部件在不同漆色下颜色乱跳，索性不画。
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(_ink(70), max(1.0, 1.0 * s)))
+        p.drawEllipse(QPointF(cx, cy), ir * 0.94, ir * 0.94)
+        p.setPen(Qt.PenStyle.NoPen)
 
     def _draw_waveform(self, p, sx, ex, base_y, max_h, s, n, tw):
         cy=base_y-max_h/2; hh=max_h/2; sc=max(200,int(tw))
