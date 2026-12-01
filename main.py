@@ -186,11 +186,14 @@ _FOG_RGB  = (245, 247, 251)      # 与机身绘制里那层雾保持同一个颜
 def _skin_hue():
     """机身主色的色相（0~1），给"彩虹要躲开底色"用。
 
-    近中性色（炭黑那种）色相没有意义，返回 None 表示不必躲。
+    只有**真正带色**的机身才需要躲：炭黑、透明玻璃、奶油米这类
+    饱和度很低的机身，色相在视觉上没有意义，躲它反而白丢一段颜色
+    （奶油米原本被躲掉整个暖色端，彩虹只剩青蓝紫，看着像褪色）。
+    所以阈值定在 0.30，只有橙红/琥珀/青瓷/橄榄/星云这种实色才让路。
     """
     r, g, b = SKIN["body"][1]
     h, sat, _v = colorsys.rgb_to_hsv(r/255.0, g/255.0, b/255.0)
-    return h if sat > 0.12 else None
+    return h if sat > 0.30 else None
 
 
 def _body_luma_now():
@@ -738,8 +741,9 @@ class CassettePlayer(QWidget):
 
         # ── 可视化 ──
         self._viz_style       = int(self._settings.value("viz_style", 0))
-        # 柱子配色：0 = 跟皮肤走，1 = 频段彩虹
-        self._color_mode      = int(self._settings.value("color_mode", 0))
+        # 柱子配色：0 = 跟皮肤走，1 = 频段彩虹（默认彩虹：频谱本来就该是彩色的）
+        # 键名带 v2：老配置里存着 0，沿用旧键会让老用户永远看不到新默认值。
+        self._color_mode      = int(self._settings.value("color_mode_v2", 1))
 
         # ── 频谱柱 ──
         self._bar_count   = 60
@@ -1996,7 +2000,7 @@ class CassettePlayer(QWidget):
     # ════════════════════════════════════════════════════════
 
     def _bar_color(self, i, t, n):
-        if getattr(self, "_color_mode", 0) == 1:
+        if getattr(self, "_color_mode", 1) == 1:
             return self._rainbow_color(i, t, n)
         # 柱数用 len(_viz_methods) 推，不再写死 6 —— 以后加第八种可视化时
         # 这里和 _cycle_viz 都得跟着改，是之前埋下的坑
@@ -2025,23 +2029,32 @@ class CassettePlayer(QWidget):
         """频段彩虹：低频到高频走一段连续色相，整段都避开机身色相。
 
         直接铺满 0→1 会在橙红机身上让红橙段整个消失 —— 和底色同一色相，
-        柱子等于画在柱子上。所以先取机身色相，把色相带起点挪到它的
-        反方向，宽度控制在半圈以内，两端都不会绕回机身色。
-        中性机身（炭黑）没有需要躲的色相，直接铺满。
+        柱子等于画在柱子上。所以取机身色相，把色相带**对称地**摆到它的
+        对面：起止两端各离机身色相 0.18（约 65°），总宽 0.64（约 230°）。
+        这样既有足够多的颜色，两端又都不会绕回机身色。
+        中性机身（炭黑、透明玻璃、奶油米）没有需要躲的色相，直接铺满整圈。
+
+        色相带按位置固定，不随时间整体平移 —— 平移会让整条带慢慢转进
+        机身色相里，转一圈总有几秒整排柱子发红，和机身糊成一片。真正的
+        动感交给柱子本身的跳动，这里只让色相随柱高轻微摆动约 ±0.02，
+        响的时候偏一点、落下去回来，颜色是「活」的但不乱跑。
         """
         base = _skin_hue()
+        x = i / max(1, n - 1)
+
         if base is None:
-            hue = (i / max(1, n-1)) * 0.92
+            hue = 0.96 * x
         else:
-            hue = ((base + 0.38) % 1.0) + 0.50 * (i / max(1, n-1))
-        hue = (hue + self._hue_offset * 0.05) % 1.0
+            hue = (base + 0.18) + 0.64 * x
+        hue = (hue + 0.02 * (t - 0.5)) % 1.0
 
         if _on_light_body():
-            # 亮底上必须把明度压下去才有足够对比，同时把饱和度提上来，
-            # 否则彩虹在米色机身上会灰成一片（试过 0.60/0.52，偏脏）
-            sat, val = 0.72, 0.44 + t * 0.20
+            # 亮底（米色、琥珀金）上要靠「深而艳」而不是「深而灰」拉开对比：
+            # 饱和度给足，明度压在 0.57 上下。原来 sat 0.72 / val 0.44 会把
+            # 彩虹洗成一片脏紫灰，在奶油米上几乎看不出是彩虹。
+            sat, val = 0.92, 0.57 + t * 0.23
         else:
-            sat, val = 0.84, 0.78 + t * 0.22
+            sat, val = 0.96, 0.86 + t * 0.18
         r, g, b = colorsys.hsv_to_rgb(hue, sat, min(1.0, val))
         return QColor(int(r*255), int(g*255), int(b*255))
 
@@ -2452,8 +2465,8 @@ class CassettePlayer(QWidget):
 
     def _cycle_color_mode(self):
         """按 C：柱子配色在「跟随皮肤」与「频段彩虹」之间切换，并记住选择。"""
-        self._color_mode = 1 - getattr(self, "_color_mode", 0)
-        self._settings.setValue("color_mode", self._color_mode)
+        self._color_mode = 1 - getattr(self, "_color_mode", 1)
+        self._settings.setValue("color_mode_v2", self._color_mode)
         print(f"[配色] {'频段彩虹' if self._color_mode else '跟随皮肤'}", flush=True)
         self.repaint()
 
