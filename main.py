@@ -39,14 +39,15 @@ from mutagen.mp3 import MP3
 
 # ════════════════════════════════════════════════════════════
 #  机身材质
-#  "orange"    —— 亮橙红实色机身（当前）：不透明，锐利，残影无藏身处。
+#  "orange"    —— 烤漆实色机身：不透明，锐利，残影无藏身处。
 #  "wallpaper" —— 把窗口背后的桌面像素烤进机身：看得见壁纸，机身内部
 #                 仍然完全不透明（alpha=255），WindowServer 无从混合。
-#  "solid"     —— 浅灰纯色机身。
-#  BODY_TINT_ALPHA 是盖在壁纸上的雾，越大越"实"、壁纸越淡。
+#  材质不再是独立状态，而是由当前皮肤决定（见 _apply_skin_material）：
+#  "透明玻璃"那套皮肤走 wallpaper，其余七套漆色都是烤漆。
+#  BODY_TINT_ALPHA 是透明皮肤上那层雾的默认浓度，越大越"实"、壁纸越淡。
 # ════════════════════════════════════════════════════════════
 BODY_MATERIAL   = "orange"
-BODY_TINT_ALPHA = 205
+BODY_TINT_ALPHA = 112
 
 # ════════════════════════════════════════════════════════════
 #  皮肤（漆色系列）
@@ -134,11 +135,66 @@ SKINS = [
          bars=[(255, 190, 110), (255, 206, 142), (250, 178, 96), (255, 214, 158),
                (246, 170, 88), (255, 198, 124), (252, 186, 104), (255, 210, 150)],
          led=((255, 180, 84), (200, 120, 50))),
+
+    # 透明不是一种"漆色"，所以它的 body 不参与绘制：机身直接烤进窗口背后的
+    # 桌面像素，只盖一层雾（T 键调浓度）。前景墨色按"壁纸与雾混合后的亮度"
+    # 自动切换深浅，小字再垫一圈反色光晕 —— 与七套漆色共用同一套绘制路径。
+    dict(key="glass", name="透明玻璃", desc="透出桌面壁纸", material="wallpaper",
+         body=[(238, 240, 245), (232, 234, 240), (222, 225, 232)],
+         ink=(45, 50, 58), ink2=(80, 86, 96),
+         label=dict(paper=(72, 64, 50), edge=(180, 170, 140),
+                    rule=(200, 190, 160), ink=(240, 235, 220),
+                    ink2=(200, 190, 170), tag=(200, 190, 160)),
+         bars=[(214, 176, 168), (228, 208, 190), (180, 196, 176), (170, 182, 204),
+               (196, 190, 206), (208, 188, 180), (186, 198, 198), (220, 204, 186)],
+         led=((80, 220, 100), (255, 160, 50))),
 ]
 
 SKIN_KEYS  = [s["key"] for s in SKINS]
 SKIN       = SKINS[0]     # 当前皮肤（模块级缓存，切换时由 _set_skin 重设）
 SKIN_TONE  = 1            # 明度档：0 浅 / 1 标准 / 2 深
+
+# 皮肤与材质是同一件事：透明那套走壁纸机身，其余七套都是烤漆实色。
+# 之所以不再让 BODY_MATERIAL 独立存在，是因为"漆色 + 材质"两根轴会打架 ——
+# 选了透明却又留着橙红漆色的状态没有任何意义，只是又一批 if 分支要维护。
+GLASS_INDEX = next(i for i, s in enumerate(SKINS)
+                   if s.get("material") == "wallpaper")
+
+
+def _skin_material(skin=None):
+    """当前皮肤的机身材质：'wallpaper'（透明）或 'paint'（烤漆）。"""
+    return (skin or SKIN).get("material", "paint")
+
+
+# 透明皮肤下机身底色是"桌面"，亮度谁也不知道。这里存底图的平均亮度，
+# 让墨色自动翻转：浅底用深字 + 白光晕，深底用浅字 + 暗光晕。
+# 否则同一套深墨在夜色壁纸上等于没写字。
+#   BODY_LUMA  底图自身的平均亮度，由 _backdrop_luma() 更新
+#   BODY_FOG   当前雾的 alpha，绘制时同步（见 paintEvent）
+# 判断能不能用深字，看的不是壁纸多亮，而是**字符实际压在什么颜色上**：
+# 雾浓到 225 时底几乎就是白的，哪怕壁纸是纯黑，深字照样正确；
+# 雾薄到 55 时底基本就是壁纸，这时才轮到壁纸的亮暗说话。
+BODY_LUMA = 245.0
+BODY_FOG  = BODY_TINT_ALPHA
+_FOG_RGB  = (245, 247, 251)      # 与机身绘制里那层雾保持同一个颜色
+
+
+def _body_luma_now():
+    """当前机身（壁纸与雾混合后）的等效亮度。"""
+    a = max(0.0, min(1.0, BODY_FOG / 255.0))
+    fog_luma = 0.299*_FOG_RGB[0] + 0.587*_FOG_RGB[1] + 0.114*_FOG_RGB[2]
+    return BODY_LUMA * (1 - a) + fog_luma * a
+
+
+def _on_dark_backdrop():
+    """透明皮肤且机身偏暗 —— 前景要反过来用浅墨。"""
+    return _skin_material() == "wallpaper" and _body_luma_now() < 135
+
+
+def _apply_skin_material():
+    """把皮肤的材质写进 BODY_MATERIAL —— 所有绘制分支读的都是这一个全局。"""
+    globals()["BODY_MATERIAL"] = ("wallpaper" if _skin_material() == "wallpaper"
+                                  else "orange")
 
 
 def _set_skin(idx=None, tone=None):
@@ -148,6 +204,7 @@ def _set_skin(idx=None, tone=None):
         SKIN = SKINS[max(0, min(int(idx), len(SKINS)-1))]
     if tone is not None:
         SKIN_TONE = max(0, min(int(tone), 2))
+    _apply_skin_material()
 
 
 def _crgb(t, a=255):
@@ -186,9 +243,14 @@ def _on_light_body():
 
 
 def _ink(alpha=235):
-    """机身前景文字/图标的墨色：烤漆机身用皮肤墨色，壁纸/浅灰用深灰。"""
+    """机身前景文字/图标的墨色。
+
+    烤漆机身用皮肤的墨色；透明机身看桌面亮暗自动翻转（深底配浅字）。
+    """
     if BODY_MATERIAL == "orange":
         return _crgb(SKIN["ink"], alpha)
+    if _on_dark_backdrop():
+        return QColor(243, 246, 250, alpha)
     return QColor(45, 50, 58, alpha)
 
 
@@ -196,6 +258,8 @@ def _ink2(alpha=215):
     """次要文字：副标题、小字标注。"""
     if BODY_MATERIAL == "orange":
         return _crgb(SKIN["ink2"], alpha)
+    if _on_dark_backdrop():
+        return QColor(214, 220, 230, alpha)
     return QColor(80, 86, 96, alpha)
 
 
@@ -574,8 +638,10 @@ class CassettePlayer(QWidget):
                                      len(SKINS)-1))
         self._skin_tone = max(0, min(int(self._settings.value("skin_tone", 1)), 2))
         _set_skin(self._skin_idx, self._skin_tone)
-        # 本版固定为橙红机身：不吃 body_material 的历史持久化，
-        # 免得旧配置（wallpaper/solid）把默认外观顶掉；运行时按 B 仍可临时切换。
+        # B 键从透明切回时要回到"你最后用的那套漆色"，而不是永远回到亮橙红
+        self._last_paint_idx = (self._skin_idx
+                                if _skin_material() != "wallpaper" else 0)
+        # 材质不再单独持久化：它跟着皮肤走，旧配置里的 body_material 一律忽略。
 
         # ── 可视化 ──
         self._viz_style       = int(self._settings.value("viz_style", 0))
@@ -827,32 +893,63 @@ class CassettePlayer(QWidget):
             if q is not None and not q.isNull():
                 self._backdrop = q
                 self._backdrop_pos = (gp.x(), gp.y(), w, h)
+                self._backdrop_luma()
         except Exception:
             # 抓不到就退化成纯色机身，绝不因为底图失败而影响播放
             pass
 
-    # 机身"实"度预设：数字是盖在壁纸上的雾的 alpha，越大越实
-    _TINT_STEPS = [(235, "纯色感·最清晰"), (205, "很实·壁纸很淡"),
-                   (178, "中等"), (145, "偏透"), (108, "很透·壁纸明显")]
+    def _backdrop_luma(self):
+        """底图平均亮度，写进模块级 BODY_LUMA 供 _ink 决定用深字还是浅字。
+
+        缩到 1×1 再取色，等于整幅的平均；结果按底图对象缓存，
+        逐帧重绘时不会重复做缩放。
+        """
+        bd = self._backdrop
+        if bd is None or bd.isNull():
+            globals()["BODY_LUMA"] = 245.0
+            return 245.0
+        if getattr(self, "_bd_luma_key", None) == id(bd):
+            return self._bd_luma
+        tiny = bd.scaled(1, 1, Qt.AspectRatioMode.IgnoreAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+        c = tiny.pixelColor(0, 0)
+        self._bd_luma = 0.299*c.red() + 0.587*c.green() + 0.114*c.blue()
+        self._bd_luma_key = id(bd)
+        globals()["BODY_LUMA"] = self._bd_luma
+        return self._bd_luma
+
+    # 透明皮肤的雾浓度预设：数字是盖在壁纸上的雾的 alpha，越大越实
+    _TINT_STEPS = [(225, "纯色感·最清晰"), (178, "很实·壁纸很淡"),
+                   (145, "中等"), (112, "偏透·默认"), (82, "很透"),
+                   (55, "最透·接近玻璃")]
 
     _TONE_NAMES = ["浅", "标准", "深"]
 
+    def _tint_index(self):
+        """当前雾浓度在档位表里的下标；命中不了就取最接近的一档。"""
+        vals = [v for v, _ in self._TINT_STEPS]
+        if self._body_tint in vals:
+            return vals.index(self._body_tint)
+        return min(range(len(vals)), key=lambda i: abs(vals[i] - self._body_tint))
+
     def _cycle_skin(self):
-        """按 P：换皮肤（漆色色相），循环一圈。记住选择。"""
-        if BODY_MATERIAL != "orange":
-            # 壁纸/浅灰材质下没有漆色可言，先切回烤漆机身
-            globals()["BODY_MATERIAL"] = "orange"
-            self._settings.setValue("body_material", "orange")
+        """按 P：换皮肤，循环一圈。记住选择。
+
+        七套漆色之后是"透明玻璃"，它把材质切成壁纸机身 —— 材质由皮肤
+        决定，所以这里不再需要"切回烤漆"的兜底分支。
+        """
         self._skin_idx = (self._skin_idx + 1) % len(SKINS)
         _set_skin(self._skin_idx, self._skin_tone)
         self._settings.setValue("skin_idx", self._skin_idx)
         sk = SKINS[self._skin_idx]
+        if _skin_material(sk) == "wallpaper":
+            self._refresh_backdrop(force=True)   # 立刻抓一次当前桌面
         print(f"[皮肤] {sk['name']} · {sk['desc']}", flush=True)
         self.update()
 
     def _cycle_body_tint(self):
-        """按 T：烤漆机身循环明度档（浅/标准/深）；其它材质循环透明度。"""
-        if BODY_MATERIAL == "orange":
+        """按 T：烤漆皮肤调明度（浅/标准/深）；透明皮肤调雾的浓度。"""
+        if _skin_material() != "wallpaper":
             self._skin_tone = (self._skin_tone + 1) % 3
             _set_skin(self._skin_idx, self._skin_tone)
             self._settings.setValue("skin_tone", self._skin_tone)
@@ -860,34 +957,31 @@ class CassettePlayer(QWidget):
             print(f"[皮肤] {sk['name']} · {self._TONE_NAMES[self._skin_tone]}", flush=True)
             self.update()
             return
-        vals = [v for v, _ in self._TINT_STEPS]
-        try:
-            i = vals.index(self._body_tint)
-        except ValueError:
-            i = -1
-        i = (i + 1) % len(vals)
-        self._body_tint = vals[i]
+        i = (self._tint_index() + 1) % len(self._TINT_STEPS)
+        self._body_tint = self._TINT_STEPS[i][0]
         self._settings.setValue("body_tint", self._body_tint)
         print(f"[机身] {self._TINT_STEPS[i][1]}  (tint={self._body_tint})", flush=True)
         self.update()
 
     def _cycle_body_material(self):
-        """按 B：三种机身循环切换，并记住选择。
+        """按 B：在"当前漆色"和"透明玻璃"之间直切 —— P 键的快捷方式。
 
-        orange    —— 亮橙红实色（不透明，锐利）
-        wallpaper —— 透出壁纸（把桌面像素烤进机身，内部仍不透明）
-        solid     —— 浅灰纯色
+        以前这里是独立的三态材质（烤漆/壁纸/浅灰），既记在配置里又和皮肤
+        各自为政，切了透明再按 P 会互相覆盖。现在材质是皮肤的属性，
+        B 只是跳过中间那六种漆色，并在切回来时回到你最后用的那套漆色。
         """
-        order = ["orange", "wallpaper", "solid"]
-        names = {"orange": "橙红实色", "wallpaper": "透明壁纸", "solid": "浅灰实色"}
-        cur = globals().get("BODY_MATERIAL", "orange")
-        i = order.index(cur) if cur in order else 0
-        nxt = order[(i + 1) % len(order)]
-        globals()["BODY_MATERIAL"] = nxt
-        self._settings.setValue("body_material", nxt)
-        if nxt == "wallpaper":
-            self._refresh_backdrop(force=True)   # 立刻抓一次当前桌面
-        print(f"[机身] {names[nxt]}", flush=True)
+        if _skin_material() == "wallpaper":
+            idx = getattr(self, "_last_paint_idx", 0)
+        else:
+            self._last_paint_idx = self._skin_idx
+            idx = GLASS_INDEX
+        self._skin_idx = idx
+        _set_skin(idx, self._skin_tone)
+        self._settings.setValue("skin_idx", idx)
+        sk = SKINS[idx]
+        if _skin_material(sk) == "wallpaper":
+            self._refresh_backdrop(force=True)
+        print(f"[皮肤] {sk['name']} · {sk['desc']}", flush=True)
         self.update()
 
     def repaint_clean(self):
@@ -1072,6 +1166,10 @@ class CassettePlayer(QWidget):
         bw   = w - mg * 2
         bh   = h - mg * 2
 
+        # 透明皮肤的墨色要跟着桌面亮暗翻，画之前先把底图亮度与雾浓度同步一次
+        if BODY_MATERIAL == "wallpaper":
+            globals()["BODY_FOG"] = self._body_tint
+            self._backdrop_luma()
         pix = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
         pix.fill(Qt.GlobalColor.transparent)
 
@@ -1114,21 +1212,19 @@ class CassettePlayer(QWidget):
             body_grad.setColorAt(0.45, QColor(c1[0], c1[1], c1[2], 255))
             body_grad.setColorAt(1.00, QColor(c2[0], c2[1], c2[2], 255))
             p.fillPath(body, body_grad)
-        elif BODY_MATERIAL == "solid":
-            body_grad = QLinearGradient(0, mg, 0, cb)
-            body_grad.setColorAt(0.0, QColor(247, 248, 251, 255))
-            body_grad.setColorAt(0.6, QColor(238, 240, 245, 255))
-            body_grad.setColorAt(1.0, QColor(226, 229, 236, 255))
-            p.fillPath(body, body_grad)
         else:
-            if self._backdrop is None:
+            # 透明皮肤：烤进桌面像素 + 一层可调的雾（T 键）
+            # 抓不到底图时（没装 pyobjc、屏幕录制权限没给）会退化成浅灰底，
+            # 这时的重试要节流，否则每帧都去调一次 CGWindowList 很贵。
+            if self._backdrop is None and time.monotonic() - self._backdrop_t > 1.0:
                 self._refresh_backdrop(force=True)
             if self._backdrop is not None:
                 p.drawImage(QRectF(mg, mg, bw, bh), self._backdrop)
             else:
                 p.fillPath(body, QColor(238, 240, 245, 255))
             # 极薄一层雾：压住壁纸存在感，前景文字和柱子保持清晰（不模糊）
-            p.fillPath(body, QColor(245, 247, 251, self._body_tint))
+            p.fillPath(body, QColor(_FOG_RGB[0], _FOG_RGB[1], _FOG_RGB[2],
+                                    self._body_tint))
         p.setPen(Qt.PenStyle.NoPen)
 
         self._draw_bevels(p, mg, cb, bw, bh, s)
@@ -1273,7 +1369,7 @@ class CassettePlayer(QWidget):
 
         # 装饰横线
         p.setPen(QPen(_lb("rule", 70) if BODY_MATERIAL == 'orange'
-                      else QColor(200,190,160,50), max(1,int(s))))
+                      else QColor(200,190,160,80), max(1,int(s))))
         for i in range(2):
             ly = top_y + int(22*s) + i*int(20*s)
             p.drawLine(int(bl_x+int(16*s)), ly, int(br_x-int(16*s)), ly)
@@ -1288,7 +1384,7 @@ class CassettePlayer(QWidget):
 
         # TYPE II / C-60
         p.setFont(QFont("Consolas", max(7, int(8*s))))
-        p.setPen(_lb("tag", 175) if BODY_MATERIAL == 'orange' else QColor(200,190,160,60))
+        p.setPen(_lb("tag", 175) if BODY_MATERIAL == 'orange' else QColor(200,190,160,120))
         p.drawText(QRectF(bl_x+int(20*s), bot_y-int(16*s), int(60*s), int(13*s)),
                    Qt.AlignmentFlag.AlignLeft, "TYPE Ⅱ  C-60")
 
@@ -1306,7 +1402,7 @@ class CassettePlayer(QWidget):
             p.drawRoundedRect(QRectF(cx0,cy0,cs,cs), 5, 5)
         else:
             p.setPen(Qt.PenStyle.NoPen); p.setBrush(_lb("rule", 110) if BODY_MATERIAL == 'orange'
-                                                 else QColor(100,90,70,60))
+                                                 else QColor(150,138,110,70))
             p.drawRoundedRect(QRectF(cx0,cy0,cs,cs), 5, 5)
             p.setPen(_lb("ink2", 140) if BODY_MATERIAL == 'orange' else QColor(150,140,120,80))
             p.setFont(QFont("Segoe UI Emoji", max(10,int(16*s))))
@@ -1355,11 +1451,18 @@ class CassettePlayer(QWidget):
                 # 当前行：高亮
                 font_sz = max(9, int(13*s)); fnt = QFont("Microsoft YaHei", font_sz)
                 fnt.setBold(True); p.setFont(fnt)
-                p.setPen(_ink(238) if BODY_MATERIAL == 'orange' else QColor(240, 220, 160, 220))
+                if BODY_MATERIAL == 'orange':
+                    p.setPen(_ink(238))
+                elif _skin_material() == "wallpaper":
+                    p.setPen(_ink(238))          # 底是未知桌面，跟着亮暗翻转
+                else:
+                    p.setPen(QColor(240, 220, 160, 220))
             else:
                 font_sz = max(8, int(11*s)); p.setFont(QFont("Microsoft YaHei", font_sz))
                 alpha   = 80 if abs(offset) == 2 else 120
-                p.setPen(_ink(alpha) if BODY_MATERIAL == 'orange' else QColor(200, 190, 160, alpha))
+                p.setPen(_ink(alpha) if BODY_MATERIAL == 'orange' or
+                         _skin_material() == "wallpaper"
+                         else QColor(200, 190, 160, alpha))
             p.drawText(QRectF(mg+int(30*s), ly - line_h/2, w-mg*2-int(60*s), line_h),
                        Qt.AlignmentFlag.AlignCenter|Qt.AlignmentFlag.AlignVCenter, text)
         p.restore()
@@ -1529,8 +1632,10 @@ class CassettePlayer(QWidget):
                           max(1, int(1*s)), max(1, int(1*s)))
         # 状态文字
         p.setFont(QFont("Consolas", max(6, int(7*s))))
-        if _on_light_body() and BODY_MATERIAL == 'orange':
-            # 亮底机身：灯芯本身就是暗红，标签再用暗红就彻底糊进底色了
+        if ((_on_light_body() and BODY_MATERIAL == 'orange')
+                or _skin_material() == "wallpaper"):
+            # 亮底机身：灯芯本身就是暗红，标签再用暗红就彻底糊进底色了；
+            # 透明皮肤的底色是桌面，同样不能拿灯芯色当字色
             p.setPen(_ink2(min(255, alpha + 30)))
         else:
             p.setPen(QColor(base.red(), base.green(), base.blue(), min(255, alpha + 30)))
@@ -1656,6 +1761,24 @@ class CassettePlayer(QWidget):
     #  进度条（含拖拽气泡）
     # ──────────────────────────────────────────────────────────
 
+    def _readable_text(self, p, rect, align, text):
+        """透明机身上的小字：先垫一圈反色光晕，任何壁纸下都读得清。
+
+        漆色机身的底是已知的，深字自然够对比；透明机身的底是桌面，
+        可能是一张深色壁纸、也可能是一张白色文档。光晕颜色跟着底图翻：
+        浅底垫白光、深底垫暗光，字本身则由 _ink 自动切成深/浅。
+        """
+        col = p.pen().color()
+        if _skin_material() != "wallpaper":
+            p.drawText(rect, align, text)
+            return
+        p.setPen(QColor(0, 0, 0, 150) if _on_dark_backdrop()
+                 else QColor(255, 255, 255, 150))
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            p.drawText(rect.translated(dx, dy), align, text)
+        p.setPen(col)
+        p.drawText(rect, align, text)
+
     def _draw_progress(self, p, wsx, wex, wtw, base_y, wh_, s, cb):
         prog_y = base_y - wh_ - int(24*s)
         dur    = self.audio.duration(); pos_ms = self.audio.position()
@@ -1665,13 +1788,13 @@ class CassettePlayer(QWidget):
             sec = ms//1000; return f"{sec//60:02d}:{sec%60:02d}"
 
         p.setFont(QFont("Consolas", max(9,int(12*s))))
-        # [ChatGPT 诊断] 透明机身+浅色壁纸，用深色文字
+        # 时间码在透明机身上是深字压壁纸，需要一圈白色光晕才站得住
         p.setPen(_ink(235))
-        p.drawText(QRectF(wsx-int(70*s), prog_y-int(12*s), int(65*s), int(20*s)),
-                   Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter, _fmt(pos_ms))
-        p.drawText(QRectF(wex+int(5*s), prog_y-int(12*s), int(65*s), int(20*s)),
-                   Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,
-                   "-"+_fmt(max(0, dur-pos_ms)))
+        self._readable_text(p, QRectF(wsx-int(70*s), prog_y-int(12*s), int(65*s), int(20*s)),
+                            Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter, _fmt(pos_ms))
+        self._readable_text(p, QRectF(wex+int(5*s), prog_y-int(12*s), int(65*s), int(20*s)),
+                            Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,
+                            "-"+_fmt(max(0, dur-pos_ms)))
 
         ph = int(4*s)
         self._progress_rect = QRectF(wsx, prog_y, wtw, ph)
@@ -1734,12 +1857,8 @@ class CassettePlayer(QWidget):
 
     def _bar_color(self, i, t, n):
         if self._viz_style < 6:
-            if BODY_MATERIAL == "orange":
-                # 柱子颜色跟皮肤走：深底用明亮柱、亮底用深色柱
-                pal = SKIN["bars"]
-            else:
-                pal = [(185,150,145),(200,180,165),(155,170,150),(145,155,175),
-                       (170,165,180),(180,160,155),(160,170,170),(190,175,160)]
+            # 柱子颜色跟皮肤走：深底用明亮柱、亮底用深色柱、透明底用中间调
+            pal = SKIN["bars"]
             idx = int((i/n * len(pal) + self._hue_offset * len(pal)) % len(pal))
             r,g,b = pal[idx]
             # 亮底机身的柱子本身就是深色，再按柱高压暗会连成一排黑栅栏
