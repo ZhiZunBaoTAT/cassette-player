@@ -2114,18 +2114,8 @@ class CassettePlayer(QWidget):
         ast = 2 * math.pi / n
         half = ast / 2
 
-        p.setPen(Qt.PenStyle.NoPen)
-        # 盘面：一层很淡的暗盘 + 两圈刻度环。428px 宽的频谱带里这个圆只有
-        # 90px，不垫底就像一枚贴在机身上的彩色贴纸；垫上之后就成一个"表盘"。
-        p.setBrush(QColor(0, 0, 0, 16) if not _on_light_body()
-                   else QColor(40, 34, 26, 14))
-        p.drawEllipse(QPointF(cx, cy), mr, mr)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for rf in (0.36, 0.68):
-            p.setPen(QPen(_ink(26), max(1.0, 1.0 * s)))
-            p.drawEllipse(QPointF(cx, cy), mr * rf, mr * rf)
-        p.setPen(QPen(_ink(46), max(1.0, 1.0 * s)))
-        p.drawEllipse(QPointF(cx, cy), mr, mr)
+        # 不画底盘、不画刻度环：外圈那条线会把雷达"框住"，看着像给频谱
+        # 套了个圆框。柱子本身就是形状，直接浮在机身上，和柱状图一致。
         p.setPen(Qt.PenStyle.NoPen)
 
         for i in range(n):
@@ -2146,13 +2136,8 @@ class CassettePlayer(QWidget):
             p.setBrush(QColor(c.red(), c.green(), c.blue(), 255))
             p.drawPath(path)
 
-        # 中心留空（露出机身色），只加一圈细描边当作"轴"。
-        # 之前这里压了一枚 _ink 圆片：琥珀金/炭黑这类深墨皮肤的轴是黑的，
-        # 亮墨皮肤又是奶白的，同一个部件在不同漆色下颜色乱跳，索性不画。
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(_ink(70), max(1.0, 1.0 * s)))
-        p.drawEllipse(QPointF(cx, cy), ir * 0.94, ir * 0.94)
-        p.setPen(Qt.PenStyle.NoPen)
+        # 中心直接留空（露出机身色），连描边也不画 —— 任何一圈线都会重新
+        # 变成"框"。60 个楔形的内角本来就切得整齐，不需要盖。
 
     def _draw_waveform(self, p, sx, ex, base_y, max_h, s, n, tw):
         cy=base_y-max_h/2; hh=max_h/2; sc=max(200,int(tw))
