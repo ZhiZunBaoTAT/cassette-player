@@ -24,11 +24,12 @@ import numpy as np
 from scipy.fft import rfft
 from pydub import AudioSegment
 
-from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QFileDialog
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QFileDialog,
+                              QMenu, QLineEdit)
 from PyQt6.QtCore    import Qt, QTimer, QRectF, QPointF, QUrl, QSettings, QEasingCurve, QEvent
 from PyQt6.QtGui     import (QPainter, QColor, QBrush, QPen, QFont,
                               QLinearGradient, QPainterPath,
-                              QPixmap, QImage, QBitmap)
+                              QPixmap, QImage, QBitmap, QIcon)
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 from mutagen import File as MutagenFile
@@ -283,11 +284,43 @@ class AudioEngine:
     def get_spectrum(self, pos, n):   return self._decoder.get_spectrum(pos, n)
     def get_bass_energy(self, pos):   return self._decoder.get_bass_energy(pos)
 
+    AUDIO_EXTS = {'.mp3', '.flac', '.wav', '.ogg', '.m4a', '.aac'}
+
     def load_folder(self, folder):
-        exts = {'.mp3','.flac','.wav','.ogg','.m4a','.aac'}
-        self._playlist = sorted(str(f) for ext in exts
+        self._playlist = sorted(str(f) for ext in self.AUDIO_EXTS
                                 for f in Path(folder).rglob(f'*{ext}'))
+        self._index = -1
         return len(self._playlist)
+
+    def set_playlist(self, paths):
+        """整体替换歌单（用于启动时恢复上次的列表）。"""
+        self._playlist = [str(p) for p in paths]
+        self._index    = -1
+        return len(self._playlist)
+
+    def add_paths(self, paths):
+        """把文件/文件夹**追加**到歌单末尾，重复的跳过，返回新增数量。
+
+        之前只有 load_folder()，一调用就整份替换，所以"再添一个文件夹"等于
+        把上一批歌全丢掉；这也是"添加的歌单下次打开就没了"的一半原因。
+        """
+        seen  = set(self._playlist)
+        added = 0
+        for p in paths:
+            p = str(p)
+            if os.path.isdir(p):
+                cand = sorted(str(f) for ext in self.AUDIO_EXTS
+                              for f in Path(p).rglob(f'*{ext}'))
+            elif Path(p).suffix.lower() in self.AUDIO_EXTS:
+                cand = [p]
+            else:
+                cand = []
+            for c in cand:
+                if c not in seen:
+                    seen.add(c)
+                    self._playlist.append(c)
+                    added += 1
+        return added
 
     def play_index(self, idx):
         if 0 <= idx < len(self._playlist):
@@ -347,6 +380,34 @@ class AudioEngine:
         except Exception:
             pass
         return meta
+
+
+# ════════════════════════════════════════════════════════════
+#  侧边栏搜索框
+# ════════════════════════════════════════════════════════════
+
+class SearchEdit(QLineEdit):
+    """侧边栏里的搜索输入框。
+
+    用真的 QLineEdit 而不是自绘，关键原因是**中文输入法**：
+    自绘控件只能收到已上屏的 keyPress，用拼音打"真爱"时候选词进不来，
+    一个字都搜不到。这里只在 QLineEdit 上加两个按键语义：
+      Esc   → 清空并收起焦点
+      Enter → 立刻播放第一条结果（搜索时最顺手的动作）
+    """
+
+    def __init__(self, on_escape, on_enter, parent=None):
+        super().__init__(parent)
+        self._on_escape = on_escape
+        self._on_enter  = on_enter
+
+    def keyPressEvent(self, event):
+        k = event.key()
+        if k == Qt.Key.Key_Escape:
+            self._on_escape(); event.accept(); return
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._on_enter(); event.accept(); return
+        super().keyPressEvent(event)
 
 
 # ════════════════════════════════════════════════════════════
@@ -415,6 +476,14 @@ class CassettePlayer(QWidget):
         self._sidebar_frac   = 0.0   # 0.0=关闭，1.0=完全展开
         self._sidebar_hover  = -1    # 鼠标悬停的列表项索引
 
+        # ── 歌单搜索 ──
+        self._search_text    = ""    # 当前搜索词
+        self._pl_view        = []    # 当前列表实际显示的曲目索引（搜索时是过滤结果）
+        self._search_rect    = QRectF()  # 搜索框在窗口内的位置（供布局/点击）
+        self._search_edit    = None  # QLineEdit 子控件（在 _setup_ui 里创建）
+        self._pl_scroll      = 0     # 列表顶部显示的索引（可滚）
+        self._pl_follow      = True  # 是否跟随当前曲目自动滚动（滚一下滚轮就关掉）
+
         # ── 歌词 ──
         self._lrc_lines = []   # [(ms, text), ...]
         self._lrc_idx   = -1   # 当前行
@@ -460,12 +529,78 @@ class CassettePlayer(QWidget):
     def _setup_ui(self):
         self.setMinimumSize(500, 320)
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)          # 接收拖入的音频文件/文件夹
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setStyleSheet("background: transparent;")
         self._btn_play_text = "▶"
         self._btn_regions   = []
         self._btn_hover     = -1
+        self._build_search_edit()
+
+    def _build_search_edit(self):
+        """侧边栏里的搜索框。
+
+        为什么用真的 QLineEdit，而不是在 paintEvent 里自己画一个：
+        自己画就得自己处理键盘、光标、退格、选中……还有最要命的**中文输入法**。
+        非输入框控件收到的是已上屏的 keyPress，中文候选词根本进不来，
+        用户搜"真爱"会一个字都打不出。QLineEdit 天生带输入法支持，
+        所以这里用控件，只把外观剥掉（无边框、半透明、圆角）融进侧边栏。
+        """
+        e = SearchEdit(self._clear_search, self._play_first_match, self)
+        e.setPlaceholderText("搜索歌曲…")
+        e.setVisible(False)
+        e.setStyleSheet("""
+            QLineEdit {
+                background: rgba(255, 255, 255, 20);
+                border: 1px solid rgba(214, 200, 168, 46);
+                border-radius: 11px;
+                color: #EDE6D4;
+                padding-left: 2px;
+                padding-right: 6px;
+                selection-background-color: rgba(240, 220, 160, 120);
+                selection-color: #1A1C22;
+            }
+            QLineEdit:focus {
+                background: rgba(255, 255, 255, 32);
+                border: 1px solid rgba(240, 220, 160, 120);
+            }
+        """)
+        e.textChanged.connect(self._on_search_changed)
+        # 放大镜：手绘一个 pixmap 当 action 图标，不用 emoji（不同机器字形差异大）
+        pm = QPixmap(20, 20)
+        pm.fill(Qt.GlobalColor.transparent)
+        pp = QPainter(pm)
+        pp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pp.setPen(QPen(QColor(214, 200, 168, 190), 1.8))
+        pp.drawEllipse(QRectF(4.5, 4.5, 8, 8))
+        pp.drawLine(12, 12, 15.5, 15.5)
+        pp.end()
+        e.addAction(QIcon(pm), QLineEdit.ActionPosition.LeadingPosition)
+
+        cm = QPixmap(16, 16)
+        cm.fill(Qt.GlobalColor.transparent)
+        cp = QPainter(cm)
+        cp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cp.setPen(QPen(QColor(214, 200, 168, 170), 1.6))
+        cp.drawLine(5, 5, 11, 11)
+        cp.drawLine(11, 5, 5, 11)
+        cp.end()
+        self._clear_act = e.addAction(QIcon(cm), QLineEdit.ActionPosition.TrailingPosition)
+        self._clear_act.setToolTip("清空")
+        self._clear_act.triggered.connect(e.clear)
+        self._clear_act.setVisible(False)      # 空的时候不占位置
+
+        self._search_edit = e
+
+    def _clear_search(self):
+        """清空搜索并收回焦点（Esc）。"""
+        if self._search_edit is None:
+            return
+        self._search_edit.clear()          # 会触发 textChanged → _on_search_changed
+        self._search_edit.clearFocus()
+        self._pl_follow = True
+        self.update()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -841,6 +976,10 @@ class CassettePlayer(QWidget):
 
         if self._sidebar_frac > 0.01:
             self._draw_sidebar(p, w, h, s)
+        elif self._search_edit is not None and self._search_edit.isVisible():
+            # 侧边栏收完后要主动藏掉子控件：它是真控件，不会跟着 paintEvent 一起消失
+            self._search_edit.clearFocus()
+            self._search_edit.setVisible(False)
 
         p.restore()
         p.end()
@@ -1560,12 +1699,12 @@ class CassettePlayer(QWidget):
         x0     = int(-sb_w * (1.0 - frac))   # 左边起始 x（负值到 0）
         mg     = int(18*s)
 
-        # 背景
+        # 背景（比原来稍微实一点：机身是亮的金属铭牌，alpha 200 时歌名压不住底）
         p.setPen(Qt.PenStyle.NoPen)
         grad = QLinearGradient(x0, 0, x0+sb_w, 0)
-        grad.setColorAt(0,   QColor(20, 22, 30, 220))
-        grad.setColorAt(0.85,QColor(30, 33, 42, 200))
-        grad.setColorAt(1,   QColor(30, 33, 42,   0))
+        grad.setColorAt(0,   QColor(18, 20, 27, 240))
+        grad.setColorAt(0.85,QColor(26, 29, 38, 230))
+        grad.setColorAt(1,   QColor(26, 29, 38,   0))
         p.fillRect(QRectF(x0, mg, sb_w, h-mg*2), grad)
 
         # 右边缘淡出
@@ -1573,34 +1712,89 @@ class CassettePlayer(QWidget):
         edge_g.setColorAt(0, QColor(0,0,0,0)); edge_g.setColorAt(1, QColor(0,0,0,0))
         p.fillRect(QRectF(x0+sb_w-int(20*s), mg, int(20*s), h-mg*2), edge_g)
 
-        if not self.audio.playlist: return
+        if not self.audio.playlist:
+            if self._search_edit is not None:
+                self._search_edit.setVisible(False)
+            return
+
+        # 当前视图：搜索时只含命中项，索引与歌单下标不再一一对应
+        view      = self._pl_indices()
+        self._pl_view = view
+        total_all = len(self.audio.playlist)
+        total     = len(view)
+        searching = bool(self._search_text.strip())
 
         # 标题栏
         p.setFont(QFont("Microsoft YaHei", max(9,int(12*s))))
         p.setPen(QColor(200,190,160,180))
-        p.drawText(QRectF(x0+int(10*s), mg+int(6*s), sb_w-int(20*s), int(22*s)),
-                   Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,
-                   f"播放列表  ({len(self.audio.playlist)})")
+        # 缩进到 30（和歌名同一条基线）：机身圆角半径 22px，标题行 y≈24~46
+        # 正好落在圆角的弧线里，靠得太左会把"播"字切掉半边。
+        title = f"播放列表  ({total}/{total_all})" if searching else f"播放列表  ({total_all})"
+        p.drawText(QRectF(x0+int(30*s), mg+int(6*s), sb_w-int(40*s), int(22*s)),
+                   Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter, title)
 
         # 分隔线
         p.setPen(QPen(QColor(200,190,160,40),1))
         p.drawLine(int(x0+int(8*s)), int(mg+int(28*s)),
                    int(x0+sb_w-int(20*s)), int(mg+int(28*s)))
 
+        # 搜索框：真正负责输入的是 QLineEdit 子控件，这里只算位置 + 托底描边
+        search_h = int(22*s)
+        search_y = mg + int(33*s)
+        search_x = x0 + int(16*s)
+        search_w = max(int(40*s), sb_w - int(48*s))
+        self._search_rect = QRectF(search_x, search_y, search_w, search_h)
+        if self._search_edit is not None:
+            ed = self._search_edit
+            # 侧边栏滑出时才露出来；太早显示会在机身外飘着一个输入框
+            if frac > 0.15:
+                ed.setGeometry(int(search_x), int(search_y), int(search_w), int(search_h))
+                ed.setFont(QFont("Microsoft YaHei", max(8, int(10.5*s))))
+                if not ed.isVisible():
+                    ed.setVisible(True)
+                ed.raise_()
+            elif ed.isVisible():
+                ed.clearFocus()
+                ed.setVisible(False)
+
         # 歌曲列表
         item_h    = int(24*s)
-        list_top  = mg + int(32*s)
-        list_h    = h - mg*2 - int(32*s) - int(8*s)
+        list_top  = search_y + search_h + int(7*s)
+        list_h    = h - mg*2 - (list_top - mg) - int(8*s)
         visible_n = max(1, list_h // item_h)
         cur       = self.audio.current_index
-        # 居中显示当前歌曲
-        scroll_start = max(0, cur - visible_n // 2)
-        scroll_start = min(scroll_start, max(0, len(self.audio.playlist) - visible_n))
+        max_start = max(0, total - visible_n)
+
+        # 当前曲目在视图里的位置（搜索过滤掉它时就是 -1）
+        try:
+            cur_pos = view.index(cur) if cur >= 0 else -1
+        except ValueError:
+            cur_pos = -1
+
+        # 滚动位置：
+        #   _pl_follow=True  —— 跟随当前曲目居中（默认，像以前一样）
+        #   _pl_follow=False —— 用 _pl_scroll，滚轮能翻到后面的歌
+        # 以前这里无条件用"以当前曲目居中"重算 scroll_start，等于每帧都把
+        # 用户的滚动位置冲掉，所以永远只能看到当前曲目附近那几首。
+        if self._pl_follow and cur_pos >= 0:
+            scroll_start = min(max(0, cur_pos - visible_n // 2), max_start)
+            self._pl_scroll = scroll_start
+        else:
+            scroll_start = max(0, min(self._pl_scroll, max_start))
+            self._pl_scroll = scroll_start
+
+        if total == 0:
+            p.setFont(QFont("Microsoft YaHei", max(8,int(11*s))))
+            p.setPen(QColor(170,165,155,140))
+            p.drawText(QRectF(x0+int(18*s), list_top+int(18*s), sb_w-int(42*s), int(40*s)),
+                       Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop,
+                       f"没有找到含“{self._search_text.strip()}”的歌曲")
 
         p.setFont(QFont("Microsoft YaHei", max(8,int(11*s))))
         for vi in range(visible_n):
-            idx = scroll_start + vi
-            if idx >= len(self.audio.playlist): break
+            vp = scroll_start + vi
+            if vp >= total: break
+            idx    = view[vp]
             iy     = list_top + vi * item_h
             is_cur = (idx == cur)
             hov    = (self._sidebar_hover == idx)
@@ -1619,14 +1813,20 @@ class CassettePlayer(QWidget):
             col = QColor(240,220,160,220) if is_cur else QColor(190,185,175,160)
             p.setPen(col)
 
-            # 序号
-            p.setFont(QFont("Consolas", max(7,int(9*s))))
-            p.drawText(QRectF(x0+int(8*s), iy, int(20*s), item_h),
+            # 序号（显示歌单里的原始序号，搜索时也能一眼对上是哪首）
+            # macOS 没有 Consolas，Qt 会回退到更宽的等宽字体 —— 之前框宽 18px
+            # 右对齐，两位数会被裁掉首位（"16" 只剩 "6"）。这里给足 26px，
+            # 并把可用的等宽字体列出来，免得每次启动都走字体别名查找。
+            nf = QFont()
+            nf.setFamilies(["Menlo", "Consolas", "DejaVu Sans Mono", "Courier New"])
+            nf.setPointSize(max(7, int(9*s)))
+            p.setFont(nf)
+            p.drawText(QRectF(x0+int(4*s), iy, int(26*s), item_h),
                        Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,
                        str(idx+1))
             # 歌名（截断）
             p.setFont(QFont("Microsoft YaHei", max(8,int(11*s))))
-            p.drawText(QRectF(x0+int(30*s), iy, sb_w-int(50*s), item_h),
+            p.drawText(QRectF(x0+int(36*s), iy, sb_w-int(64*s), item_h),
                        Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,
                        name)
             # 当前播放指示
@@ -1634,6 +1834,21 @@ class CassettePlayer(QWidget):
                 p.setFont(QFont("Segoe UI Symbol", max(7,int(9*s))))
                 p.drawText(QRectF(x0+int(6*s), iy, int(18*s), item_h),
                            Qt.AlignmentFlag.AlignCenter, "▶")
+
+        # 滚动条：列表装不下时出现，给"还能往下翻"一个可见线索
+        if total > visible_n:
+            # 放在渐变还没淡掉的区域（靠右太靠外就看不见了）
+            bar_x = x0 + sb_w - int(28*s)
+            bar_y = list_top
+            bar_h = visible_n * item_h
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 30))
+            p.drawRoundedRect(QRectF(bar_x, bar_y, int(4*s), bar_h), 2, 2)
+            thumb_h = max(item_h * 1.2, bar_h * visible_n / total)
+            frac    = scroll_start / max(1, max_start)
+            ty      = bar_y + (bar_h - thumb_h) * frac
+            p.setBrush(QColor(245, 225, 165, 200))
+            p.drawRoundedRect(QRectF(bar_x, ty, int(4*s), thumb_h), 2, 2)
 
         # 保存侧边栏区域供点击检测
         self._sidebar_rect   = QRectF(x0, mg, sb_w-int(20*s), h-mg*2)
@@ -1648,14 +1863,52 @@ class CassettePlayer(QWidget):
     # ════════════════════════════════════════════════════════
 
     def _open_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择音乐文件夹")
-        if folder:
-            cnt = self.audio.load_folder(folder)
-            if cnt > 0:
-                self.audio.play_index(0); self._update_track_info()
-                self._btn_play_text = "⏸"; self.update()
-            else:
-                self._track_title = "未找到音乐文件"; self._track_artist = folder
+        """选文件夹并**追加**到歌单。
+
+        以前这里是 load_folder()，一调用就整份替换：先开 A 文件夹、再开 B，
+        A 的歌就被静默丢掉了 —— 用户说的"添加的歌单全丢了"有一半是这个。
+        现在改成追加，想清空走右键菜单。
+        """
+        folder = QFileDialog.getExistingDirectory(self, "选择音乐文件夹（追加到歌单）")
+        if not folder:
+            return
+        was_empty = not self.audio.playlist
+        added = self.audio.add_paths([folder])
+        if added > 0:
+            if was_empty:
+                self.audio.play_index(0)
+                self._btn_play_text = "⏸"
+            self._update_track_info()
+            self._save_state()
+            self._pl_follow = True
+            self._sidebar_open = True      # 展开让人看到加进去了
+            self.update()
+        elif not self.audio.playlist:
+            self._track_title = "未找到音乐文件"; self._track_artist = folder
+
+    def _clear_playlist(self):
+        """清空歌单（右键菜单）。连配置里的记录一起删掉，否则重启又回来。"""
+        self.audio.stop()
+        self.audio.set_playlist([])
+        self._settings.remove("playlist_paths")
+        self._settings.remove("last_index")
+        self._track_title = "未播放"; self._track_artist = "请打开音乐文件夹"
+        self._cover_pixmap = None
+        self._lrc_lines = []
+        self._lrc_idx   = -1
+        self._btn_play_text = "▶"
+        self._search_text = ""
+        if self._search_edit is not None:
+            self._search_edit.clear()   # 旧过滤条件留着，下次加歌会看不到新歌
+        self.update()
+
+    def contextMenuEvent(self, event):
+        """右键菜单：添加/清空。给"追加"和"重新来一份"两个出口。"""
+        menu = QMenu(self)
+        menu.addAction("添加文件夹…", self._open_folder)
+        act = menu.addAction("清空播放列表", self._clear_playlist)
+        act.setEnabled(bool(self.audio.playlist))
+        menu.exec(event.globalPos())
 
     def _play_pause(self):
         if not self.audio.playlist: self._open_folder(); return
@@ -1668,12 +1921,14 @@ class CassettePlayer(QWidget):
 
     def _next(self):
         if self.audio.playlist:
+            self._pl_follow = True          # 切歌后列表重新跟随当前曲目
             self._start_transition()
             self.audio.next(); self._update_track_info()
             self._btn_play_text = "⏸"; self.update()
 
     def _prev(self):
         if self.audio.playlist:
+            self._pl_follow = True          # 切歌后列表重新跟随当前曲目
             self._start_transition()
             self.audio.prev(); self._update_track_info()
             self._btn_play_text = "⏸"; self.update()
@@ -1705,6 +1960,83 @@ class CassettePlayer(QWidget):
 
     def _toggle_sidebar(self):
         self._sidebar_open = not self._sidebar_open
+        if self._sidebar_open:
+            self._pl_follow = True          # 打开时先定位到正在播的那首
+        elif self._search_edit is not None:
+            self._search_edit.clearFocus()  # 收起来时别留着焦点吃键盘
+
+    # ── 搜索 ──────────────────────────────────────────────────
+    def _pl_indices(self):
+        """当前列表要显示的曲目索引。
+
+        没有搜索词时就是全部；有搜索词时按歌名/路径（含歌手目录）做
+        不区分大小写的子串匹配，歌名命中的排在路径命中的前面，
+        这样搜"真爱"时歌名以"真爱"开头的会比路径里恰好含这两个字的更靠前。
+
+        结果按 (歌单长度, 搜索词) 缓存：侧边栏是逐帧重绘的，
+        几千首的库每次都做一遍全表匹配没必要。
+        """
+        key = (len(self.audio.playlist), self._search_text)
+        if getattr(self, "_pl_view_key", None) == key and self._pl_view_cache is not None:
+            return self._pl_view_cache
+
+        n = len(self.audio.playlist)
+        q = self._search_text.strip().lower()
+        if not q:
+            out = list(range(n))
+        else:
+            by_name, by_path = [], []
+            for i, path in enumerate(self.audio.playlist):
+                fp = Path(path)
+                if q in fp.stem.lower():
+                    by_name.append(i)
+                elif q in path.lower() or q in fp.parent.name.lower():
+                    by_path.append(i)
+            out = by_name + by_path
+
+        self._pl_view_key   = key
+        self._pl_view_cache = out
+        return out
+
+    def _on_search_changed(self, text):
+        self._search_text = text
+        if getattr(self, "_clear_act", None) is not None:
+            self._clear_act.setVisible(bool(text))
+        self._pl_follow = False     # 搜索时列表从第一条结果开始，别去追当前曲目
+        self._pl_scroll = 0
+        self._pl_view = self._pl_indices()   # 立刻刷新，别等下一帧 paint
+        self.update()
+
+    def _focus_search(self):
+        """展开侧边栏并把焦点给搜索框（Cmd+F / “/” 触发）。"""
+        if not self.audio.playlist or self._search_edit is None:
+            return
+        self._sidebar_open = True
+        self._search_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self._search_edit.selectAll()
+
+    def _play_row(self, view_pos):
+        """按"列表里第几行"（而非歌单索引）播放——搜索后两者不再相等。"""
+        view = self._pl_indices()      # 现算，避免用上一帧的过滤结果点错歌
+        if 0 <= view_pos < len(view):
+            self._start_transition()
+            self.audio.play_index(view[view_pos])
+            self._update_track_info()
+            self._btn_play_text = "⏸"
+            self._pl_follow = True      # 点过之后重新跟随选中的这首
+            if self._search_edit is not None:
+                self._search_edit.clearFocus()   # 交还焦点，空格才是播放/暂停
+            self.update()
+            return True
+        return False
+
+    def _play_first_match(self):
+        """回车：播第一条结果，然后把焦点还给主界面（别一直卡在输入框里）。"""
+        if not self._pl_view:
+            return
+        self._play_row(0)
+        if self._search_edit is not None:
+            self._search_edit.clearFocus()
 
     def _cycle_play_mode(self):
         self.audio.cycle_play_mode()
@@ -1723,20 +2055,39 @@ class CassettePlayer(QWidget):
             self._save_state()
 
     def _save_state(self):
-        if self.audio.playlist and self.audio.current_index >= 0:
-            self._settings.setValue("last_folder",
-                str(Path(self.audio.playlist[0]).parent))
+        """把整份歌单 + 当前曲目写进配置。
+
+        以前只存"第一首歌所在的文件夹"，有两个致命问题：
+          1. 文件夹按 rglob 递归收集，第一首歌可能在某个子目录里，重启后
+             只加载那个子目录 —— 其余全丢；
+          2. 拖入/多个文件夹拼起来的歌单根本不属于任何一个文件夹。
+        改成直接存路径列表，怎么加的都能原样回来。
+        """
+        pl = self.audio.playlist
+        if pl:
+            self._settings.setValue("playlist_paths", list(pl))
             self._settings.setValue("last_index", self.audio.current_index)
+            self._settings.setValue("last_folder", str(Path(pl[0]).parent))
 
     def _restore_state(self):
-        folder = self._settings.value("last_folder")
-        if folder and os.path.isdir(folder):
-            cnt = self.audio.load_folder(folder)
-            if cnt > 0:
-                idx = self._settings.value("last_index", 0, type=int)
-                self.audio.play_index(min(idx, cnt-1))
-                self._update_track_info()
-                self._btn_play_text = "⏸"; self.update(); return
+        paths = self._settings.value("playlist_paths") or []
+        if isinstance(paths, str):
+            paths = [paths]
+        # 过滤掉已经被删掉/挪走的文件，剩下的保持原顺序
+        paths = [p for p in paths if os.path.isfile(p)]
+
+        if not paths:                      # 兼容旧版本只存过文件夹的情况
+            folder = self._settings.value("last_folder")
+            if folder and os.path.isdir(folder):
+                self.audio.load_folder(folder)
+                paths = list(self.audio.playlist)
+
+        if paths:
+            self.audio.set_playlist(paths)
+            idx = self._settings.value("last_index", 0, type=int)
+            self.audio.play_index(min(max(idx, 0), len(paths) - 1))
+            self._update_track_info()
+            self._btn_play_text = "⏸"; self.update(); return
         self._track_title = "未播放"; self._track_artist = "请打开音乐文件夹"
 
     # ════════════════════════════════════════════════════════
@@ -1758,15 +2109,11 @@ class CassettePlayer(QWidget):
         # 侧边栏点击（列表项切歌）
         if (self._sidebar_frac > 0.3 and hasattr(self,'_sidebar_rect')
                 and self._sidebar_rect.contains(pos)):
-            # 关闭按钮区（标题行）
             ly = pos.y() - self._sidebar_list_y
             if ly >= 0:
-                item_idx = self._sidebar_scroll + int(ly // self._sidebar_item_h)
-                if 0 <= item_idx < len(self.audio.playlist):
-                    self._start_transition()
-                    self.audio.play_index(item_idx)
-                    self._update_track_info()
-                    self._btn_play_text = "⏸"; self.update()
+                # 点的是"列表里第几行"，搜索后要经 _pl_view 换算成歌单索引，
+                # 直接拿行号当索引会在过滤状态下播到不相干的歌。
+                self._play_row(self._sidebar_scroll + int(ly // self._sidebar_item_h))
             return
 
         # 播放模式按钮
@@ -1887,8 +2234,9 @@ class CassettePlayer(QWidget):
             if (self._sidebar_frac > 0.3 and hasattr(self,'_sidebar_list_y')
                     and hasattr(self,'_sidebar_rect') and self._sidebar_rect.contains(pos)):
                 ly  = pos.y()-self._sidebar_list_y
-                hov = (self._sidebar_scroll+int(ly//self._sidebar_item_h)
-                       if ly >= 0 else -1)
+                vp  = self._sidebar_scroll+int(ly//self._sidebar_item_h) if ly >= 0 else -1
+                view = self._pl_view or []
+                hov = view[vp] if 0 <= vp < len(view) else -1
                 if hov != self._sidebar_hover:
                     self._sidebar_hover = hov; self.update()
                 self.setCursor(Qt.CursorShape.PointingHandCursor); return
@@ -1914,6 +2262,53 @@ class CassettePlayer(QWidget):
         self._vol_dragging = False
         self._resize_corner = None; self._drag_start = None
 
+    def wheelEvent(self, event):
+        """侧边栏展开时，滚轮翻歌单。
+
+        以前没有这个函数，滚轮事件直接落到 Qt 默认实现（什么都不做），
+        而列表又被强制"以当前曲目居中"，所以永远看不到后面的歌。
+        """
+        if self._sidebar_frac > 0.3:
+            total = len(self._pl_view or self.audio.playlist)
+            vis   = getattr(self, '_sidebar_vis_n', 1)
+            if total > vis:
+                dy = event.angleDelta().y()
+                if dy != 0:
+                    # 一次滚 3 行；dy>0 是往上滚（看更早的歌）
+                    self._pl_follow = False
+                    self._pl_scroll = max(0, min(self._pl_scroll + (-3 if dy > 0 else 3),
+                                                 total - vis))
+                    self.update()
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    # ── 拖入音频文件：追加到歌单 ──
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        files = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if not files:
+            return
+        was_empty = not self.audio.playlist
+        n = self.audio.add_paths(files)
+        if n <= 0:
+            return
+        if was_empty:
+            self.audio.play_index(0)
+            self._btn_play_text = "⏸"
+        self._update_track_info()
+        self._save_state()
+        self._pl_follow = True
+        self._sidebar_open = True          # 展开列表，让"加进去了"看得见
+        self.update()
+
     def mouseDoubleClickEvent(self, event):
         """双击切换侧边栏"""
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1934,6 +2329,10 @@ class CassettePlayer(QWidget):
         elif k == Qt.Key.Key_B:     self.player._cycle_body_material()
         elif k == Qt.Key.Key_L:     self._toggle_sidebar()
         elif k == Qt.Key.Key_R:     self._cycle_play_mode()
+        elif k == Qt.Key.Key_Slash: self._focus_search()      # “/” 直接搜
+        elif k == Qt.Key.Key_F and (event.modifiers()
+                                    & Qt.KeyboardModifier.ControlModifier):
+            self._focus_search()                              # Cmd+F
         elif k == Qt.Key.Key_Up:
             self.audio.set_volume(min(1.0,self.audio.volume+0.05)); self.update()
         elif k == Qt.Key.Key_Down:
