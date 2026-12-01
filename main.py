@@ -26,7 +26,8 @@ from pydub import AudioSegment
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QFileDialog,
                               QMenu, QLineEdit)
-from PyQt6.QtCore    import Qt, QTimer, QRectF, QPointF, QUrl, QSettings, QEasingCurve, QEvent
+from PyQt6.QtCore    import (Qt, QTimer, QRectF, QPointF, QUrl, QSettings,
+                             QEasingCurve, QEvent, QLineF)
 from PyQt6.QtGui     import (QPainter, QColor, QBrush, QPen, QFont,
                               QLinearGradient, QPainterPath,
                               QPixmap, QImage, QBitmap, QIcon)
@@ -47,19 +48,150 @@ from mutagen.mp3 import MP3
 BODY_MATERIAL   = "orange"
 BODY_TINT_ALPHA = 205
 
-# 橙红机身的三个深浅（按 T 键切换）：(名字, 顶部, 中部, 底部)
-ORANGE_VARIANTS = [
-    ("亮橙红", (255, 116, 76), (255, 88, 50), (234, 58, 22)),
-    ("更亮",   (255, 136, 100), (255, 106, 66), (243, 78, 40)),
-    ("更浓",   (250, 100, 64), (236, 70, 38), (206, 46, 16)),
+# ════════════════════════════════════════════════════════════
+#  皮肤（漆色系列）
+# ════════════════════════════════════════════════════════════
+#  换漆只换 5 组颜色，不换五金：
+#    body   机身三段渐变（顶光/中段/底部）
+#    ink    主墨（文字、图标、进度、音量）
+#    ink2   次墨（副标题、小字）
+#    label  铭牌纸（纸底/纸边/装饰线/印字/小字/角标）
+#    bars   频谱柱 8 档
+#    led    左下角状态灯（亮/暗两态）
+#
+#  磁带本体、卷盘、四角螺丝、LED 分段电平表属于"五金与指示"，
+#  任何皮肤下都不动 —— 见 _draw_reel / _draw_screws / _draw_led_meter。
+#  一条机器的不同配色若连指示灯语义色都换了，就不像同一台机器了。
+#
+#  按 P 换皮肤（色相循环），按 T 在当前皮肤内调明度（浅/标准/深）。
+SKINS = [
+    dict(key="crimson", name="亮橙红", desc="暖调醒目",
+         body=[(255, 110, 72), (255, 86, 48), (232, 56, 20)],
+         ink=(255, 246, 232), ink2=(255, 228, 206),
+         label=dict(paper=(255, 244, 226), edge=(198, 158, 116),
+                    rule=(178, 136, 98), ink=(72, 48, 26),
+                    ink2=(120, 90, 60), tag=(158, 120, 86)),
+         bars=[(255, 243, 224), (255, 232, 198), (252, 222, 182), (255, 238, 208),
+               (248, 226, 190), (255, 235, 206), (250, 220, 184), (255, 240, 214)],
+         led=((255, 240, 206), (255, 198, 152))),
+
+    dict(key="amber", name="琥珀金", desc="七十年代音响",
+         body=[(255, 193, 112), (240, 162, 36), (198, 120, 8)],
+         ink=(60, 36, 8), ink2=(96, 62, 20),
+         label=dict(paper=(255, 251, 240), edge=(150, 100, 28),
+                    rule=(175, 128, 52), ink=(64, 40, 10),
+                    ink2=(112, 76, 28), tag=(140, 98, 36)),
+         bars=[(192, 94, 16), (158, 68, 10), (212, 118, 28), (140, 56, 6),
+               (202, 104, 20), (172, 78, 14), (222, 130, 34), (150, 62, 8)],
+         led=((170, 40, 10), (140, 70, 20))),
+
+    dict(key="celadon", name="青瓷蓝", desc="冷调 · 配爵士",
+         body=[(127, 180, 221), (61, 127, 184), (36, 90, 140)],
+         ink=(234, 244, 255), ink2=(206, 228, 248),
+         label=dict(paper=(238, 246, 255), edge=(150, 190, 220),
+                    rule=(120, 168, 205), ink=(20, 50, 82),
+                    ink2=(48, 86, 122), tag=(96, 140, 178)),
+         bars=[(234, 246, 255), (210, 234, 250), (186, 220, 244), (222, 240, 252),
+               (198, 228, 246), (240, 248, 255), (206, 232, 248), (216, 238, 252)],
+         led=((200, 232, 255), (140, 196, 240))),
+
+    dict(key="olive", name="橄榄绿", desc="户外装备感",
+         body=[(168, 181, 122), (119, 135, 74), (85, 99, 47)],
+         ink=(242, 245, 224), ink2=(218, 226, 196),
+         label=dict(paper=(246, 248, 232), edge=(150, 163, 110),
+                    rule=(126, 142, 90), ink=(40, 50, 22),
+                    ink2=(76, 90, 46), tag=(112, 128, 72)),
+         bars=[(238, 244, 214), (218, 230, 186), (198, 214, 158), (226, 236, 200),
+               (206, 222, 170), (244, 248, 228), (214, 228, 180), (222, 234, 192)],
+         led=((232, 246, 186), (178, 200, 118))),
+
+    dict(key="cream", name="奶油米", desc="经典卡座 · 深色铭牌",
+         body=[(246, 240, 225), (229, 217, 192), (198, 184, 156)],
+         ink=(56, 50, 40), ink2=(92, 82, 66),
+         label=dict(paper=(84, 72, 52), edge=(118, 102, 76),
+                    rule=(142, 126, 98), ink=(252, 246, 232),
+                    ink2=(226, 214, 192), tag=(186, 172, 146)),
+         bars=[(108, 88, 58), (132, 110, 74), (92, 74, 48), (146, 122, 84),
+               (116, 94, 62), (80, 64, 42), (138, 114, 78), (102, 84, 54)],
+         led=((198, 58, 36), (240, 152, 64))),
+
+    dict(key="charcoal", name="炭黑", desc="夜间 · 琥珀灯",
+         body=[(85, 85, 90), (49, 49, 53), (28, 28, 31)],
+         ink=(240, 237, 230), ink2=(206, 202, 194),
+         label=dict(paper=(240, 235, 222), edge=(150, 148, 140),
+                    rule=(170, 166, 156), ink=(50, 46, 40),
+                    ink2=(94, 88, 78), tag=(126, 120, 108)),
+         bars=[(255, 190, 110), (255, 206, 142), (250, 178, 96), (255, 214, 158),
+               (246, 170, 88), (255, 198, 124), (252, 186, 104), (255, 210, 150)],
+         led=((255, 180, 84), (200, 120, 50))),
 ]
+
+SKIN_KEYS  = [s["key"] for s in SKINS]
+SKIN       = SKINS[0]     # 当前皮肤（模块级缓存，切换时由 _set_skin 重设）
+SKIN_TONE  = 1            # 明度档：0 浅 / 1 标准 / 2 深
+
+
+def _set_skin(idx=None, tone=None):
+    """写入当前的皮肤与明度档（绘制时各函数直接读 SKIN / SKIN_TONE）。"""
+    global SKIN, SKIN_TONE
+    if idx is not None:
+        SKIN = SKINS[max(0, min(int(idx), len(SKINS)-1))]
+    if tone is not None:
+        SKIN_TONE = max(0, min(int(tone), 2))
+
+
+def _crgb(t, a=255):
+    return QColor(t[0], t[1], t[2], a)
+
+
+def _mix(t, u, k):
+    """把颜色 t 朝 u 混进 k（0~1）"""
+    return (int(t[0] + (u[0]-t[0])*k),
+            int(t[1] + (u[1]-t[1])*k),
+            int(t[2] + (u[2]-t[2])*k))
+
+
+def _skin_body():
+    """当前皮肤的三段机身色，按 SKIN_TONE 整体提亮或压暗。
+
+    三档明度全部由一组基色算出来，皮肤配置里就不用写 3×6 份渐变。
+    """
+    b = SKIN["body"]
+    if SKIN_TONE == 1:
+        return b
+    tgt = (255, 255, 255) if SKIN_TONE == 0 else (0, 0, 0)
+    k   = 0.11 if SKIN_TONE == 0 else 0.13
+    return [_mix(c, tgt, k) for c in b]
+
+
+def _on_light_body():
+    """机身是否是亮底（琥珀金、奶油米）。
+
+    亮底上白光倒角会糊成一片、浅色进度轨道会看不见，这些地方要反过来打光。
+    """
+    if BODY_MATERIAL != "orange":
+        return False        # 壁纸/浅灰机身沿用原参数，行为不变
+    r, g, b = SKIN["body"][1]
+    return 0.299*r + 0.587*g + 0.114*b > 165
 
 
 def _ink(alpha=235):
-    """机身前景文字/图标的墨色：橙底用米白，浅色底用深灰。"""
+    """机身前景文字/图标的墨色：烤漆机身用皮肤墨色，壁纸/浅灰用深灰。"""
     if BODY_MATERIAL == "orange":
-        return QColor(255, 246, 232, alpha)
+        return _crgb(SKIN["ink"], alpha)
     return QColor(45, 50, 58, alpha)
+
+
+def _ink2(alpha=215):
+    """次要文字：副标题、小字标注。"""
+    if BODY_MATERIAL == "orange":
+        return _crgb(SKIN["ink2"], alpha)
+    return QColor(80, 86, 96, alpha)
+
+
+def _lb(key, alpha=255):
+    """铭牌配色：paper / edge / rule / ink / ink2 / tag"""
+    return _crgb(SKIN["label"][key], alpha)
 
 
 # ════════════════════════════════════════════════════════════
@@ -424,7 +556,11 @@ class CassettePlayer(QWidget):
         self._settings = QSettings("CassettePlayer", "CassettePlayer")
         # 机身的"实"度：越大越实、壁纸越淡（按 T 键循环切换并记住）
         self._body_tint = int(self._settings.value("body_tint", BODY_TINT_ALPHA))
-        self._orange_idx = int(self._settings.value("orange_idx", 0))
+        # 皮肤：P 换色相、T 换明度，两者正交，都记住选择
+        self._skin_idx  = max(0, min(int(self._settings.value("skin_idx", 0)),
+                                     len(SKINS)-1))
+        self._skin_tone = max(0, min(int(self._settings.value("skin_tone", 1)), 2))
+        _set_skin(self._skin_idx, self._skin_tone)
         # 本版固定为橙红机身：不吃 body_material 的历史持久化，
         # 免得旧配置（wallpaper/solid）把默认外观顶掉；运行时按 B 仍可临时切换。
 
@@ -574,7 +710,7 @@ class CassettePlayer(QWidget):
         pp.setRenderHint(QPainter.RenderHint.Antialiasing)
         pp.setPen(QPen(QColor(214, 200, 168, 190), 1.8))
         pp.drawEllipse(QRectF(4.5, 4.5, 8, 8))
-        pp.drawLine(12, 12, 15.5, 15.5)
+        pp.drawLine(QLineF(12.0, 12.0, 15.5, 15.5))
         pp.end()
         e.addAction(QIcon(pm), QLineEdit.ActionPosition.LeadingPosition)
 
@@ -666,12 +802,29 @@ class CassettePlayer(QWidget):
     _TINT_STEPS = [(235, "纯色感·最清晰"), (205, "很实·壁纸很淡"),
                    (178, "中等"), (145, "偏透"), (108, "很透·壁纸明显")]
 
+    _TONE_NAMES = ["浅", "标准", "深"]
+
+    def _cycle_skin(self):
+        """按 P：换皮肤（漆色色相），循环一圈。记住选择。"""
+        if BODY_MATERIAL != "orange":
+            # 壁纸/浅灰材质下没有漆色可言，先切回烤漆机身
+            globals()["BODY_MATERIAL"] = "orange"
+            self._settings.setValue("body_material", "orange")
+        self._skin_idx = (self._skin_idx + 1) % len(SKINS)
+        _set_skin(self._skin_idx, self._skin_tone)
+        self._settings.setValue("skin_idx", self._skin_idx)
+        sk = SKINS[self._skin_idx]
+        print(f"[皮肤] {sk['name']} · {sk['desc']}", flush=True)
+        self.update()
+
     def _cycle_body_tint(self):
-        """按 T：橙色机身循环深浅；其它材质循环透明度。都会记住选择。"""
+        """按 T：烤漆机身循环明度档（浅/标准/深）；其它材质循环透明度。"""
         if BODY_MATERIAL == "orange":
-            self._orange_idx = (self._orange_idx + 1) % len(ORANGE_VARIANTS)
-            self._settings.setValue("orange_idx", self._orange_idx)
-            print(f"[机身] {ORANGE_VARIANTS[self._orange_idx][0]}", flush=True)
+            self._skin_tone = (self._skin_tone + 1) % 3
+            _set_skin(self._skin_idx, self._skin_tone)
+            self._settings.setValue("skin_tone", self._skin_tone)
+            sk = SKINS[self._skin_idx]
+            print(f"[皮肤] {sk['name']} · {self._TONE_NAMES[self._skin_tone]}", flush=True)
             self.update()
             return
         vals = [v for v, _ in self._TINT_STEPS]
@@ -922,7 +1075,7 @@ class CassettePlayer(QWidget):
         if BODY_MATERIAL == "orange":
             # 亮橙红机身：实色、不透明。机身内每个像素 alpha=255，
             # WindowServer 没有半透明像素可混合 → 残影在结构上不可能出现。
-            c0, c1, c2 = ORANGE_VARIANTS[self._orange_idx][1:]
+            c0, c1, c2 = _skin_body()
             body_grad = QLinearGradient(0, mg, 0, cb)
             body_grad.setColorAt(0.00, QColor(c0[0], c0[1], c0[2], 255))
             body_grad.setColorAt(0.45, QColor(c1[0], c1[1], c1[2], 255))
@@ -1000,19 +1153,23 @@ class CassettePlayer(QWidget):
 
     def _draw_bevels(self, p, mg, cb, bw, bh, s):
         e = int(5 * s)
+        # 亮底机身：白光压下去、黑影也收一点，否则顶部糊成一片白、底部显脏
+        light = _on_light_body()
+        hi = 26 if light else 55
+        lo = 24 if light else 45
         tg = QLinearGradient(0, mg, 0, mg+e)
-        tg.setColorAt(0, QColor(255,255,255,55)); tg.setColorAt(1, QColor(255,255,255,0))
+        tg.setColorAt(0, QColor(255,255,255,hi)); tg.setColorAt(1, QColor(255,255,255,0))
         tp = QPainterPath(); tp.addRoundedRect(QRectF(mg, mg, bw, e), 20, 20)
         p.fillPath(tp, tg)
         bg = QLinearGradient(0, cb-e, 0, cb)
-        bg.setColorAt(0, QColor(0,0,0,0)); bg.setColorAt(1, QColor(0,0,0,45))
+        bg.setColorAt(0, QColor(0,0,0,0)); bg.setColorAt(1, QColor(0,0,0,lo))
         bp = QPainterPath(); bp.addRoundedRect(QRectF(mg, cb-e, bw, e), 0, 0)
         p.fillPath(bp, bg)
         lg = QLinearGradient(mg, 0, mg+e, 0)
-        lg.setColorAt(0, QColor(255,255,255,40)); lg.setColorAt(1, QColor(255,255,255,0))
+        lg.setColorAt(0, QColor(255,255,255,int(hi*0.72))); lg.setColorAt(1, QColor(255,255,255,0))
         p.fillRect(QRectF(mg, mg+e, e, bh-e*2), lg)
         rg = QLinearGradient(mg+bw-e, 0, mg+bw, 0)
-        rg.setColorAt(0, QColor(0,0,0,0)); rg.setColorAt(1, QColor(0,0,0,35))
+        rg.setColorAt(0, QColor(0,0,0,0)); rg.setColorAt(1, QColor(0,0,0,int(lo*0.78)))
         p.fillRect(QRectF(mg+bw-e, mg+e, e, bh-e*2), rg)
 
     # ──────────────────────────────────────────────────────────
@@ -1026,6 +1183,8 @@ class CassettePlayer(QWidget):
         rng = random.Random(42)
         step = max(4, int(5 / s))
         dot_alpha = 12
+        # 亮底机身上白噪点看不出来，改用极淡的暗点，才有磨砂感
+        light = _on_light_body()
         for dx in range(0, int(bw), step):
             for dy in range(0, int(bh), step):
                 if rng.random() > 0.35: continue
@@ -1034,8 +1193,12 @@ class CassettePlayer(QWidget):
                 # 确保在圆角机身内（粗略过滤角落）
                 if x < mg+22 and y < mg+22: continue
                 if x > mg+bw-22 and y < mg+22: continue
-                brightness = rng.randint(180, 255)
-                p.setBrush(QColor(brightness, brightness, brightness, dot_alpha))
+                if light:
+                    v = rng.randint(0, 70)
+                    p.setBrush(QColor(v, v, v, dot_alpha - 2))
+                else:
+                    brightness = rng.randint(180, 255)
+                    p.setBrush(QColor(brightness, brightness, brightness, dot_alpha))
                 p.drawEllipse(QPointF(x, y), 0.8, 0.8)
 
     # ──────────────────────────────────────────────────────────
@@ -1064,9 +1227,9 @@ class CassettePlayer(QWidget):
         p.fillPath(trap(tl_x+int(2*s), tr_x-int(2*s), bl_x, br_x,
                         top_y+int(3*s), bot_y+int(4*s), cr), QColor(0,0,0,40))
         lp = trap(tl_x, tr_x, bl_x, br_x, top_y, bot_y, cr)
-        p.fillPath(lp, QColor(255, 244, 226, 246) if BODY_MATERIAL == 'orange'
+        p.fillPath(lp, _lb("paper", 246) if BODY_MATERIAL == 'orange'
                     else QColor(72, 64, 50, 160))
-        p.setPen(QPen(QColor(198,158,116,120) if BODY_MATERIAL == 'orange'
+        p.setPen(QPen(_lb("edge", 120) if BODY_MATERIAL == 'orange'
                       else QColor(180,170,140,90), 1)); p.drawPath(lp)
         p.fillPath(trap(tl_x+int(2*s), tr_x-int(2*s), bl_x+int(4*s), br_x-int(4*s),
                         top_y+int(1*s), top_y+int(8*s), int(5*s)), QColor(255,255,255,35))
@@ -1076,7 +1239,7 @@ class CassettePlayer(QWidget):
         p.fillPath(trap(tl_x, tr_x, bl_x, br_x, top_y, bot_y, cr), gg)
 
         # 装饰横线
-        p.setPen(QPen(QColor(178,136,98,70) if BODY_MATERIAL == 'orange'
+        p.setPen(QPen(_lb("rule", 70) if BODY_MATERIAL == 'orange'
                       else QColor(200,190,160,50), max(1,int(s))))
         for i in range(2):
             ly = top_y + int(22*s) + i*int(20*s)
@@ -1092,7 +1255,7 @@ class CassettePlayer(QWidget):
 
         # TYPE II / C-60
         p.setFont(QFont("Consolas", max(7, int(8*s))))
-        p.setPen(QColor(158,120,86,175) if BODY_MATERIAL == 'orange' else QColor(200,190,160,60))
+        p.setPen(_lb("tag", 175) if BODY_MATERIAL == 'orange' else QColor(200,190,160,60))
         p.drawText(QRectF(bl_x+int(20*s), bot_y-int(16*s), int(60*s), int(13*s)),
                    Qt.AlignmentFlag.AlignLeft, "TYPE Ⅱ  C-60")
 
@@ -1109,10 +1272,10 @@ class CassettePlayer(QWidget):
             p.setPen(QPen(QColor(255,255,255,40),1)); p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(QRectF(cx0,cy0,cs,cs), 5, 5)
         else:
-            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(200,168,132,110) if BODY_MATERIAL == 'orange'
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(_lb("rule", 110) if BODY_MATERIAL == 'orange'
                                                  else QColor(100,90,70,60))
             p.drawRoundedRect(QRectF(cx0,cy0,cs,cs), 5, 5)
-            p.setPen(QColor(150,112,78,140) if BODY_MATERIAL == 'orange' else QColor(150,140,120,80))
+            p.setPen(_lb("ink2", 140) if BODY_MATERIAL == 'orange' else QColor(150,140,120,80))
             p.setFont(QFont("Segoe UI Emoji", max(10,int(16*s))))
             p.drawText(QRectF(cx0,cy0,cs,cs), Qt.AlignmentFlag.AlignCenter, "♫")
 
@@ -1120,13 +1283,13 @@ class CassettePlayer(QWidget):
         tx0 = cx0 + cs + int(8*s) + self._title_slide_x
         tw  = br_x - int(16*s) - tx0
         tf  = QFont("Microsoft YaHei", max(11, int(15*s))); tf.setBold(True)
-        p.setFont(tf); p.setPen(QColor(76, 52, 30, 245) if BODY_MATERIAL == 'orange'
+        p.setFont(tf); p.setPen(_lb("ink", 245) if BODY_MATERIAL == 'orange'
                                 else QColor(240,235,220,220))
         p.save(); p.setClipRect(QRectF(cx0+cs+int(4*s), top_y, tr_x-cx0-cs-int(4*s), label_h))
         p.drawText(QRectF(tx0, top_y+int(6*s), tw, int(22*s)),
                    Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter, self._track_title)
         af = QFont("Microsoft YaHei", max(9, int(12*s)))
-        p.setFont(af); p.setPen(QColor(120, 90, 60, 215) if BODY_MATERIAL == 'orange'
+        p.setFont(af); p.setPen(_lb("ink2", 215) if BODY_MATERIAL == 'orange'
                                 else QColor(200,190,170,180))
         p.drawText(QRectF(tx0, top_y+int(30*s), tw, int(20*s)),
                    Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter, self._track_artist)
@@ -1159,7 +1322,7 @@ class CassettePlayer(QWidget):
                 # 当前行：高亮
                 font_sz = max(9, int(13*s)); fnt = QFont("Microsoft YaHei", font_sz)
                 fnt.setBold(True); p.setFont(fnt)
-                p.setPen(QColor(255, 250, 240, 235) if BODY_MATERIAL == 'orange' else QColor(240, 220, 160, 220))
+                p.setPen(_ink(238) if BODY_MATERIAL == 'orange' else QColor(240, 220, 160, 220))
             else:
                 font_sz = max(8, int(11*s)); p.setFont(QFont("Microsoft YaHei", font_sz))
                 alpha   = 80 if abs(offset) == 2 else 120
@@ -1307,11 +1470,14 @@ class CassettePlayer(QWidget):
 
         if self.audio.playing:
             breath = 0.35 + 0.65 * math.sin(self._led_phase)
-            base   = QColor(255, 240, 206) if BODY_MATERIAL == 'orange' else QColor(80, 220, 100)
-            alpha  = int(100 + breath * 155)
+            breath = max(0.0, min(1.0, breath))
+            base   = _crgb(SKIN["led"][0]) if BODY_MATERIAL == 'orange' else QColor(80, 220, 100)
+            # 亮底机身上的灯芯是深色，alpha 下限要抬高，否则呼吸到低谷就消失了
+            lo_a   = 170 if _on_light_body() else 100
+            alpha  = int(lo_a + breath * (255 - lo_a))
             label  = "PLAY"
         else:
-            base  = QColor(255, 198, 152) if BODY_MATERIAL == 'orange' else QColor(255, 160, 50)
+            base  = _crgb(SKIN["led"][1]) if BODY_MATERIAL == 'orange' else QColor(255, 160, 50)
             alpha = 140
             label = "PAUSE"
 
@@ -1330,7 +1496,11 @@ class CassettePlayer(QWidget):
                           max(1, int(1*s)), max(1, int(1*s)))
         # 状态文字
         p.setFont(QFont("Consolas", max(6, int(7*s))))
-        p.setPen(QColor(base.red(), base.green(), base.blue(), min(255, alpha + 30)))
+        if _on_light_body() and BODY_MATERIAL == 'orange':
+            # 亮底机身：灯芯本身就是暗红，标签再用暗红就彻底糊进底色了
+            p.setPen(_ink2(min(255, alpha + 30)))
+        else:
+            p.setPen(QColor(base.red(), base.green(), base.blue(), min(255, alpha + 30)))
         p.drawText(QRectF(lx + lw_ + int(4*s), ly - int(1*s),
                           int(32*s), lh_ + int(2*s)),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
@@ -1353,7 +1523,7 @@ class CassettePlayer(QWidget):
             r = QRectF(bx, by_, bs, bs)
             self._btn_regions.append(r)
             p.setPen(QColor(255,255,255,255) if self._btn_hover==i
-                    else (QColor(255,242,224,220) if BODY_MATERIAL == 'orange'
+                    else (_ink(220) if BODY_MATERIAL == 'orange'
                           else QColor(180,180,180,180)))
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, sym)
 
@@ -1375,7 +1545,7 @@ class CassettePlayer(QWidget):
         self._mode_btn_rect = QRectF(cx - sz//2, cy - sz//2, sz, sz)
         hovered = (hasattr(self,'_mode_hover') and self._mode_hover)
         p.setFont(QFont("Segoe UI Symbol", max(7, int(11*s))))
-        p.setPen(QColor(255,250,240,235) if hovered else _ink(150))
+        p.setPen(_ink(255) if hovered else _ink(150))
         p.drawText(self._mode_btn_rect, Qt.AlignmentFlag.AlignCenter, icon)
 
     # ──────────────────────────────────────────────────────────
@@ -1433,16 +1603,16 @@ class CassettePlayer(QWidget):
         vol = self.audio.volume
         self._vol_bar_rect = QRectF(bx-int(4*s), by_-int(4*s), bw_+int(8*s), bh_+int(8*s))
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255,255,255,20))
+        p.setBrush(_ink(70))
         p.drawRoundedRect(QRectF(bx, by_, bw_, bh_), 3, 3)
         fh = int(bh_*vol)
         if fh > 0:
             fg = QLinearGradient(0, by_+bh_-fh, 0, by_+bh_)
-            fg.setColorAt(0, QColor(255,225,170,235)); fg.setColorAt(1, QColor(255,190,110,205))
+            fg.setColorAt(0, _ink(240)); fg.setColorAt(1, _ink(205))
             p.setBrush(fg)
             p.drawRoundedRect(QRectF(bx, by_+bh_-fh, bw_, fh), 3, 3)
         ky = by_ + bh_ - fh
-        p.setBrush(QColor(220,230,220,230))
+        p.setBrush(_ink(232))
         p.drawEllipse(QPointF(bx+bw_/2, ky), int(5*s), int(5*s))
         p.setFont(QFont("Consolas", max(7,int(8*s))))
         p.setPen(_ink(150))
@@ -1473,7 +1643,7 @@ class CassettePlayer(QWidget):
         ph = int(4*s)
         self._progress_rect = QRectF(wsx, prog_y, wtw, ph)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255,246,232,70) if BODY_MATERIAL == 'orange' else QColor(255,255,255,30))
+        p.setBrush(_ink(70) if BODY_MATERIAL == 'orange' else QColor(255,255,255,30))
         p.drawRoundedRect(self._progress_rect, 2, 2)
 
         frac = 0.0
@@ -1481,7 +1651,7 @@ class CassettePlayer(QWidget):
             frac = min(pos_ms/dur, 1.0)
             fw   = int(self._progress_rect.width()*frac)
             if fw > 0:
-                p.setBrush(QColor(255,249,238,240) if BODY_MATERIAL == 'orange' else QColor(220,200,150,180))
+                p.setBrush(_ink(242) if BODY_MATERIAL == 'orange' else QColor(220,200,150,180))
                 p.drawRoundedRect(QRectF(self._progress_rect.x(),
                                          self._progress_rect.y(), fw, ph), 2, 2)
             dot_x = self._progress_rect.x() + self._progress_rect.width()*frac
@@ -1490,7 +1660,7 @@ class CassettePlayer(QWidget):
             dr = max(5, int(6*s))
             p.setPen(Qt.PenStyle.NoPen)
             # 光晕
-            p.setBrush(QColor(255, 100, 130, 60))
+            p.setBrush(_ink(55))
             p.drawEllipse(QPointF(dot_x, dot_y), dr+3, dr+3)
             # 菱形主体
             diamond = QPainterPath()
@@ -1499,10 +1669,11 @@ class CassettePlayer(QWidget):
             diamond.lineTo(dot_x,        dot_y + dr)
             diamond.lineTo(dot_x - dr,   dot_y)
             diamond.closeSubpath()
-            p.setBrush(QColor(255,250,242,250) if BODY_MATERIAL == 'orange' else QColor(255, 100, 130, 230))
+            p.setBrush(_ink(250) if BODY_MATERIAL == 'orange' else QColor(255, 100, 130, 230))
             p.drawPath(diamond)
             # 高光
-            p.setBrush(QColor(255,255,255,210) if BODY_MATERIAL == 'orange' else QColor(255, 200, 210, 160))
+            p.setBrush(QColor(255,255,255,200 if _on_light_body() else 120)
+                       if BODY_MATERIAL == 'orange' else QColor(255, 200, 210, 160))
             p.drawEllipse(QPointF(dot_x - dr*0.25, dot_y - dr*0.35), dr*0.3, dr*0.3)
 
         # 拖拽气泡
@@ -1531,14 +1702,15 @@ class CassettePlayer(QWidget):
     def _bar_color(self, i, t, n):
         if self._viz_style < 6:
             if BODY_MATERIAL == "orange":
-                # 橙红机身：柱子用米白→暖金，与橙底协调且对比清晰
-                pal = [(255,243,224),(255,232,198),(252,222,182),(255,238,208),
-                       (248,226,190),(255,235,206),(250,220,184),(255,240,214)]
+                # 柱子颜色跟皮肤走：深底用明亮柱、亮底用深色柱
+                pal = SKIN["bars"]
             else:
                 pal = [(185,150,145),(200,180,165),(155,170,150),(145,155,175),
                        (170,165,180),(180,160,155),(160,170,170),(190,175,160)]
             idx = int((i/n * len(pal) + self._hue_offset * len(pal)) % len(pal))
-            r,g,b = pal[idx]; sc = 0.6 + t*0.4
+            r,g,b = pal[idx]
+            # 亮底机身的柱子本身就是深色，再按柱高压暗会连成一排黑栅栏
+            sc = (0.86 + t*0.14) if _on_light_body() else (0.6 + t*0.4)
             return QColor(min(255,int(r*sc)), min(255,int(g*sc)), min(255,int(b*sc)))
         else:
             hue = (i/n + self._hue_offset) % 1.0
@@ -2325,8 +2497,9 @@ class CassettePlayer(QWidget):
         elif k == Qt.Key.Key_Right: self._next()
         elif k == Qt.Key.Key_Left:  self._prev()
         elif k == Qt.Key.Key_M:     self._toggle_mute()
-        elif k == Qt.Key.Key_T:     self.player._cycle_body_tint()
-        elif k == Qt.Key.Key_B:     self.player._cycle_body_material()
+        elif k == Qt.Key.Key_P:     self._cycle_skin()
+        elif k == Qt.Key.Key_T:     self._cycle_body_tint()
+        elif k == Qt.Key.Key_B:     self._cycle_body_material()
         elif k == Qt.Key.Key_L:     self._toggle_sidebar()
         elif k == Qt.Key.Key_R:     self._cycle_play_mode()
         elif k == Qt.Key.Key_Slash: self._focus_search()      # “/” 直接搜
