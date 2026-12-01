@@ -534,7 +534,7 @@ class SearchEdit(QLineEdit):
     用真的 QLineEdit 而不是自绘，关键原因是**中文输入法**：
     自绘控件只能收到已上屏的 keyPress，用拼音打"真爱"时候选词进不来，
     一个字都搜不到。这里只在 QLineEdit 上加两个按键语义：
-      Esc   → 清空并收起焦点
+      Esc   → 取消搜索；搜索框已空则收起侧边栏
       Enter → 立刻播放第一条结果（搜索时最顺手的动作）
     """
 
@@ -696,7 +696,7 @@ class CassettePlayer(QWidget):
         用户搜"真爱"会一个字都打不出。QLineEdit 天生带输入法支持，
         所以这里用控件，只把外观剥掉（无边框、半透明、圆角）融进侧边栏。
         """
-        e = SearchEdit(self._clear_search, self._play_first_match, self)
+        e = SearchEdit(self._escape, self._play_first_match, self)
         e.setPlaceholderText("搜索歌曲…")
         e.setVisible(False)
         e.setStyleSheet("""
@@ -742,14 +742,34 @@ class CassettePlayer(QWidget):
 
         self._search_edit = e
 
-    def _clear_search(self):
-        """清空搜索并收回焦点（Esc）。"""
-        if self._search_edit is None:
-            return
-        self._search_edit.clear()          # 会触发 textChanged → _on_search_changed
-        self._search_edit.clearFocus()
-        self._pl_follow = True
+    def _escape(self):
+        """Esc 分两层退：先退搜索，再收侧边栏。
+
+        正在搜索时按 Esc，要的是"取消这次搜索"而不是把列表整个关掉，
+        所以搜索框有字就先只清空（列表恢复全量，焦点留在框里可以重打）。
+        其余情况（搜索框已空、或焦点根本不在搜索框上 —— 点过歌、点过机身
+        都会 clearFocus）一次 Esc 就把侧边栏收回去。
+
+        返回是否真的处理了；没处理就让调用方把事件交回父类（全屏退出等）。
+        """
+        se = self._search_edit
+        if se is not None and se.hasFocus() and se.text():
+            se.clear()                     # textChanged → 列表恢复全量
+            return True
+
+        if not self._sidebar_open:
+            return False
+
+        # 收侧边栏时顺带清掉残留的搜索词，否则下次展开看到的是一份过滤过的列表
+        if se is not None and se.text():
+            se.clear()
+        self._search_text = ""
+        self._sidebar_open = False
+        self._pl_follow    = True
+        if se is not None:
+            se.clearFocus()
         self.update()
+        return True
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -2516,6 +2536,10 @@ class CassettePlayer(QWidget):
         elif k == Qt.Key.Key_L:     self._toggle_sidebar()
         elif k == Qt.Key.Key_R:     self._cycle_play_mode()
         elif k == Qt.Key.Key_Slash: self._focus_search()      # “/” 直接搜
+        elif k == Qt.Key.Key_Escape:                          # 收侧边栏 / 退搜索
+            if not self._escape():
+                super().keyPressEvent(event)                  # 没别的事就交回父类
+            return
         elif k == Qt.Key.Key_F and (event.modifiers()
                                     & Qt.KeyboardModifier.ControlModifier):
             self._focus_search()                              # Cmd+F
