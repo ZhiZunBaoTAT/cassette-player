@@ -17,7 +17,7 @@ v3.0 新增：
   继承 v2.0 全部功能
 """
 
-import sys, os, math, random, threading, io, time
+import sys, os, math, random, threading, io, time, colorsys
 from pathlib import Path
 from PyQt6.QtGui import QPainter, QImage, QPainterPath, QColor
 import numpy as np
@@ -154,6 +154,10 @@ SKIN_KEYS  = [s["key"] for s in SKINS]
 SKIN       = SKINS[0]     # 当前皮肤（模块级缓存，切换时由 _set_skin 重设）
 SKIN_TONE  = 1            # 明度档：0 浅 / 1 标准 / 2 深
 
+# 频谱显示增益：全曲基准让每根柱子在自己的最响处到 1.0，这里再整体抬一点，
+# 让副歌真正顶到天花板；抬太多会常驻截顶，反而又丢了动态。
+SPEC_DISPLAY_GAIN = 1.00
+
 # 皮肤与材质是同一件事：透明那套走壁纸机身，其余七套都是烤漆实色。
 # 之所以不再让 BODY_MATERIAL 独立存在，是因为"漆色 + 材质"两根轴会打架 ——
 # 选了透明却又留着橙红漆色的状态没有任何意义，只是又一批 if 分支要维护。
@@ -177,6 +181,16 @@ def _skin_material(skin=None):
 BODY_LUMA = 245.0
 BODY_FOG  = BODY_TINT_ALPHA
 _FOG_RGB  = (245, 247, 251)      # 与机身绘制里那层雾保持同一个颜色
+
+
+def _skin_hue():
+    """机身主色的色相（0~1），给"彩虹要躲开底色"用。
+
+    近中性色（炭黑那种）色相没有意义，返回 None 表示不必躲。
+    """
+    r, g, b = SKIN["body"][1]
+    h, sat, _v = colorsys.rgb_to_hsv(r/255.0, g/255.0, b/255.0)
+    return h if sat > 0.12 else None
 
 
 def _body_luma_now():
@@ -321,6 +335,8 @@ class LrcParser:
 # ════════════════════════════════════════════════════════════
 
 class SpectrumDecoder:
+    REF_BARS = 60        # 全曲基准按这个柱数预先算好（与界面柱数一致）
+
     def __init__(self, fft_size=1024, target_rate=22050):
         self._fft_size    = fft_size
         self._target_rate = target_rate
@@ -331,9 +347,16 @@ class SpectrumDecoder:
         self._current_file = None
         self._lock        = threading.Lock()
         self._window      = None
-        self._bin_map     = None
+        self._bin_w       = None      # (频点数 × 柱数) 的分配权重
+        self._bin_map     = None      # 旧的一对一映射，已弃用
         self._bin_counts  = None
         self._bar_count   = 0
+        # 全曲基准：每柱的 99 分位峰值 + 全曲响度参考值。
+        # 没有它就只能逐帧归一化，而逐帧归一化会把每一帧的峰值都拉成 1.0,
+        # 安静前奏和副歌在画面上一样满 —— 看起来"在动但不跟歌走"。
+        self._peak_ref    = None
+        self._e_lo        = 0.0      # 全曲响度 12 分位
+        self._e_hi        = 1.0      # 全曲响度 97 分位
 
     @property
     def ready(self): return self._ready
@@ -346,7 +369,10 @@ class SpectrumDecoder:
             self._total_samples = 0; self._ready = False
             self._current_file = None
             self._window = self._bin_map = self._bin_counts = None
+            self._bin_w = None
             self._bar_count = 0
+            self._peak_ref = None
+            self._e_lo = 0.0; self._e_hi = 1.0
 
     def load_async(self, fp):
         if self.is_current(fp) and self._ready: return
@@ -362,18 +388,54 @@ class SpectrumDecoder:
             sr      = audio.frame_rate
             samples = np.array(audio.get_array_of_samples(), dtype=np.float32)
             samples /= float(2 ** (audio.sample_width * 8 - 1))
+            if self._window is None or len(self._window) != self._fft_size:
+                self._window = np.hanning(self._fft_size).astype(np.float32)
+            # 全曲基准在锁外算完再一次性发布：换歌时不会出现
+            # "新 PCM 配旧基准"的中间态。此时 _ready 仍是 False，
+            # 绘制线程不会读到半成品。
+            self._build_bin_map(self.REF_BARS, sr)
+            ref = self._compute_peak_ref(samples, sr, self.REF_BARS)
             with self._lock:
                 self._pcm = samples; self._sample_rate = sr
                 self._total_samples = len(samples)
                 self._current_file = fp; self._ready = True
-                if self._window is None or len(self._window) != self._fft_size:
-                    self._window = np.hanning(self._fft_size).astype(np.float32)
+                self._peak_ref = ref
         except Exception as e:
             print(f"[Decoder] 失败: {fp} — {e}")
 
+    def _compute_peak_ref(self, pcm, sr, bar_count):
+        """扫一遍全曲，给每根柱子定一个"满格"参考值。
+
+        取 99 分位而不是最大值：偶发的爆音会把最大值抬到很高，
+        之后整首歌的柱子都被压在三分之一。同时记下全曲响度的 97 分位，
+        播放时当"响度门"用 —— 没有这道门，本来就很弱的柱子会被自己的
+        底噪填满，安静段落等于白压了。
+        """
+        n   = self._fft_size
+        hop = max(n // 2, int(sr * 0.25))
+        frames, energies = [], []
+        for idx in range(0, max(0, len(pcm) - n), hop):
+            win  = pcm[idx:idx + n] * self._window
+            mag  = np.abs(np.fft.rfft(win))
+            b    = np.sqrt(mag @ self._bin_w)
+            frames.append(b); energies.append(float(b.mean()))
+        if not frames:
+            self._e_lo, self._e_hi = 0.0, 1.0
+            return None
+        arr = np.array(frames, dtype=np.float32)
+        ref = np.percentile(arr, 99, axis=0)
+        # 整首歌都没什么能量的那一柱，99 分位接近 0，直接除等于放大底噪
+        ref = np.maximum(ref, ref.max() * 0.06)
+        # 响度的两端：12 分位（安静段的下沿）到 97 分位（副歌高位）。
+        # 之前只存 97 分位再用 min(1.0, ...) 截断，等于把九成帧都压到 1.0，
+        # 于是"安静"和"很响"算出来一样 —— 白做了基准。
+        self._e_lo = float(np.percentile(energies, 12))
+        self._e_hi = float(np.percentile(energies, 97)) or 1.0
+        return ref.astype(np.float32)
+
     def get_spectrum(self, pos_ms, bar_count):
         if not self._ready or self._pcm is None or bar_count < 1: return None
-        if self._bin_map is None or self._bar_count != bar_count:
+        if self._bin_w is None or self._bar_count != bar_count:
             self._build_bin_map(bar_count)
         sr    = self._sample_rate; total = self._total_samples; n = self._fft_size
         idx   = max(0, min(int(pos_ms / 1000.0 * sr), total - n))
@@ -381,13 +443,27 @@ class SpectrumDecoder:
                  else np.pad(self._pcm[idx:total] * self._window[:total-idx],
                              (0, n-(total-idx))))
         mag   = np.abs(rfft(win))
-        sums  = np.bincount(self._bin_map, weights=mag, minlength=bar_count)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            bars = sums / np.maximum(self._bin_counts, 1)
-        bars  = np.sqrt(bars)
-        mx    = bars.max()
-        if mx > 0: bars /= mx
-        return np.clip(bars, 0.05, 1.0).tolist()
+        bars  = np.sqrt(mag @ self._bin_w)
+        ref   = self._peak_ref
+        if ref is not None and len(ref) == bar_count:
+            # 两层：形状 × 响度。
+            # 形状 = 每柱除以它自己在这首歌里的 99 分位，回答"这根柱子此刻
+            #        相对它自己的最响处到了几成"，跨帧可比；
+            # 响度 = 本帧整体能量在全曲能量分布里的位置，线性映射到
+            #        0.18~1.10，回答"现在是安静段还是副歌"。
+            # 少了第二层，安静段每根柱子都顶到自己的峰值，画面依旧很满。
+            energy = float(bars.mean())
+            lo, hi = self._e_lo, self._e_hi
+            t      = 0.0 if hi <= lo else (energy - lo) / (hi - lo)
+            loud   = 0.20 + 0.90 * max(0.0, min(1.0, t))
+            # shape 开一次方：安静段每根柱子只有峰值的 10%，直接线性映射会
+            # 整排贴地、看着像没在放。0.8 次幂把弱信号抬起来，强信号几乎不动。
+            bars   = ((bars / ref) ** 0.8) * loud * SPEC_DISPLAY_GAIN
+        else:
+            # 基准还没算好（刚切歌）时退回逐帧归一化，至少画面不会空
+            mx = bars.max()
+            if mx > 0: bars /= mx
+        return np.clip(bars, 0.02, 1.0).tolist()
 
     def get_waveform(self, pos_ms, n):
         if not self._ready or self._pcm is None: return None
@@ -411,18 +487,35 @@ class SpectrumDecoder:
         bass  = mag[freqs < 200]
         return float(bass.mean()) if len(bass) > 0 else 0.0
 
-    def _build_bin_map(self, bar_count):
-        sr     = self._sample_rate
+    def _build_bin_map(self, bar_count, sr=None):
+        # 换歌时基准要在发布新 PCM 之前算好，那会儿 self._sample_rate 还是旧值
+        # （甚至为 0），所以允许显式传入采样率
+        sr     = sr or self._sample_rate
         freqs  = np.fft.rfftfreq(self._fft_size, 1.0 / sr)
         n_bins = len(freqs)
+        df     = sr / self._fft_size
         edges  = np.logspace(np.log10(30.0), np.log10(min(sr/2.0, 10000.0)), bar_count+1)
-        bmap   = np.zeros(n_bins, dtype=np.int32)
-        bcnt   = np.zeros(bar_count, dtype=np.int32)
+
+        # 原来是"每个 bin 归到第几段"的一对一映射，问题在于对数分档在低频段
+        # 比 FFT 分辨率还窄：30~100Hz 有十几段，而 1024 点 / 22.05kHz 的 bin
+        # 宽是 21.5Hz，于是大部分低频段一个 bin 都分不到，值恒为 0。
+        # 以前逐帧归一化把这排空白盖住了（0 除任何数还是 0），换成全曲基准后
+        # 就直接表现为"低频缺几根柱子"。
+        # 改成按频率重叠分配：一个 bin 跨过几段，就把能量按覆盖宽度切开分给它们，
+        # 再按列归一化成加权平均。这样每一段都连续、都有值。
+        W = np.zeros((n_bins, bar_count), dtype=np.float32)
         for bi in range(n_bins):
-            b = max(0, min(int(np.searchsorted(edges, freqs[bi]))-1, bar_count-1))
-            bmap[bi] = b; bcnt[b] += 1
-        self._bin_map    = bmap
-        self._bin_counts = np.maximum(bcnt, 1)
+            f0 = freqs[bi]; f1 = f0 + df
+            lo = max(0, int(np.searchsorted(edges, f0, side="right")) - 1)
+            hi = min(bar_count - 1, int(np.searchsorted(edges, f1, side="right")) - 1)
+            span = max(f1 - f0, 1e-6)
+            for b in range(lo, hi + 1):
+                ov = min(f1, edges[b+1]) - max(f0, edges[b])
+                if ov > 0: W[bi, b] = ov / span
+        colsum = W.sum(axis=0, keepdims=True)
+        self._bin_w      = W / np.maximum(colsum, 1e-6)
+        self._bin_map    = None          # 旧的一对一映射已弃用
+        self._bin_counts = None
         self._bar_count  = bar_count
 
 
@@ -645,11 +738,16 @@ class CassettePlayer(QWidget):
 
         # ── 可视化 ──
         self._viz_style       = int(self._settings.value("viz_style", 0))
+        # 柱子配色：0 = 跟皮肤走，1 = 频段彩虹
+        self._color_mode      = int(self._settings.value("color_mode", 0))
 
         # ── 频谱柱 ──
         self._bar_count   = 60
         self._bars        = [0.05] * self._bar_count
         self._bar_targets = [0.05] * self._bar_count
+        self._peaks       = [0.05] * self._bar_count   # 峰值保持（柱顶细线）
+        self._peak_hold   = [0] * self._bar_count      # 触顶后停留的帧数
+        self._breath      = 0.0                        # 整体胀缩（0~1）
         self._particles   = []
         self._bar_frame   = 0
         self._hue_offset  = 0.0
@@ -1100,10 +1198,33 @@ class CassettePlayer(QWidget):
             else:
                 if self._bar_frame % 4 == 0: self._random_bars()
         else:
-            for i in range(self._bar_count): self._bar_targets[i] = 0.05
+            for i in range(self._bar_count): self._bar_targets[i] = 0.02
 
+        # 平滑按真实时间算，不按帧数：帧率会在 30~50ms 之间自适应浮动，
+        # 写死"每帧 0.18"会让手感跟着电脑负载变 —— 负载高时整体变钝。
+        _dt = max(0.3, min(2.2, self._tick_interval / 33.0))
         for i in range(self._bar_count):
-            self._bars[i] += (self._bar_targets[i] - self._bars[i]) * 0.18
+            cur = self._bars[i]; tgt = self._bar_targets[i]
+            # 上升快、回落慢：鼓点要立刻立起来，但要慢慢沉下去才有余韵。
+            # 原来两个方向都是 0.18，对称的包络听起来"软"，也不像有惯性。
+            a   = 0.55 if tgt > cur else 0.065
+            eff = 1.0 - (1.0 - a) ** _dt
+            self._bars[i] = cur + (tgt - cur) * eff
+
+            # 峰值保持：柱顶拖一条细线，停一下再缓缓下坠。
+            # 这是专业频谱仪的语言，让人感到每个鼓点"打出去还有余力"。
+            if self._bars[i] >= self._peaks[i]:
+                self._peaks[i]      = self._bars[i]
+                self._peak_hold[i]  = 7
+            elif self._peak_hold[i] > 0:
+                self._peak_hold[i] -= 1
+            else:
+                self._peaks[i] = max(self._bars[i],
+                                     self._peaks[i] - 0.009 * _dt)
+
+        # 整体呼吸：全曲能量让可视化区微微胀缩，安静段收一口气
+        _avg = sum(self._bars) / max(1, self._bar_count)
+        self._breath += (_avg - self._breath) * (1.0 - (1.0 - 0.10) ** _dt)
 
         self._hue_offset = (self._hue_offset + 0.003) % 1.0
 
@@ -1306,29 +1427,44 @@ class CassettePlayer(QWidget):
     # ──────────────────────────────────────────────────────────
 
     def _draw_texture(self, p, mg, cb, bw, bh, s):
-        """在机身上叠加稀疏点噪声，模拟磨砂塑料质感"""
-        p.setPen(Qt.PenStyle.NoPen)
-        # 用固定种子确保噪声稳定（不随帧变化闪烁）
-        rng = random.Random(42)
-        step = max(4, int(5 / s))
-        dot_alpha = 12
-        # 亮底机身上白噪点看不出来，改用极淡的暗点，才有磨砂感
-        light = _on_light_body()
-        for dx in range(0, int(bw), step):
-            for dy in range(0, int(bh), step):
-                if rng.random() > 0.35: continue
-                x = mg + dx + rng.randint(0, step-1)
-                y = mg + dy + rng.randint(0, step-1)
-                # 确保在圆角机身内（粗略过滤角落）
-                if x < mg+22 and y < mg+22: continue
-                if x > mg+bw-22 and y < mg+22: continue
-                if light:
-                    v = rng.randint(0, 70)
-                    p.setBrush(QColor(v, v, v, dot_alpha - 2))
-                else:
-                    brightness = rng.randint(180, 255)
-                    p.setBrush(QColor(brightness, brightness, brightness, dot_alpha))
-                p.drawEllipse(QPointF(x, y), 0.8, 0.8)
+        """在机身上叠加稀疏点噪声，模拟磨砂塑料质感。
+
+        噪声用固定种子，图案本身从不变化 —— 但原来是每帧把几百个点重画
+        一遍，实测占掉单帧 45ms（整帧才 50ms），帧率被压到 20fps，律动看着
+        发卡。现在按尺寸缓存成一张图，之后每帧只 drawImage 一次。
+        """
+        key = (int(bw), int(bh), round(float(s), 2), _on_light_body())
+        tex = getattr(self, "_tex_img", None)
+        if tex is None or getattr(self, "_tex_key", None) != key:
+            tex = QImage(int(bw) + 2, int(bh) + 2,
+                         QImage.Format.Format_ARGB32_Premultiplied)
+            tex.fill(0)
+            qp = QPainter(tex)
+            qp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            qp.setPen(Qt.PenStyle.NoPen)
+            rng = random.Random(42)
+            step = max(4, int(5 / s))
+            dot_alpha = 12
+            light = _on_light_body()
+            for dx in range(0, int(bw), step):
+                for dy in range(0, int(bh), step):
+                    if rng.random() > 0.35: continue
+                    # 坐标改成相对机身左上角，绘制时整张图左移一像素
+                    x = dx + rng.randint(0, step-1)
+                    y = dy + rng.randint(0, step-1)
+                    # 确保在圆角机身内（粗略过滤角落）
+                    if x < 22 and y < 22: continue
+                    if x > bw-22 and y < 22: continue
+                    if light:
+                        v = rng.randint(0, 70)
+                        qp.setBrush(QColor(v, v, v, dot_alpha - 2))
+                    else:
+                        b_ = rng.randint(180, 255)
+                        qp.setBrush(QColor(b_, b_, b_, dot_alpha))
+                    qp.drawEllipse(QPointF(x + 1, y + 1), 0.8, 0.8)
+            qp.end()
+            self._tex_img = tex; self._tex_key = key
+        p.drawImage(QPointF(mg - 1, mg - 1), tex)
 
     # ──────────────────────────────────────────────────────────
     #  标签区
@@ -1611,6 +1747,10 @@ class CassettePlayer(QWidget):
             # 亮底机身上的灯芯是深色，alpha 下限要抬高，否则呼吸到低谷就消失了
             lo_a   = 170 if _on_light_body() else 125
             alpha  = int(lo_a + breath * (255 - lo_a))
+            # 节拍闪：让指示灯跟着低频一起跳。同一拍在磁带轮和灯上各响应
+            # 一次，画面就有两处同步的"心跳"，节拍感立刻清楚。
+            if self._beat_boost > 1.2:
+                alpha = min(255, alpha + int(self._beat_boost * 20))
             label  = "PLAY"
         else:
             base  = _crgb(SKIN["led"][1]) if BODY_MATERIAL == 'orange' else QColor(255, 160, 50)
@@ -1856,7 +1996,11 @@ class CassettePlayer(QWidget):
     # ════════════════════════════════════════════════════════
 
     def _bar_color(self, i, t, n):
-        if self._viz_style < 6:
+        if getattr(self, "_color_mode", 0) == 1:
+            return self._rainbow_color(i, t, n)
+        # 柱数用 len(_viz_methods) 推，不再写死 6 —— 以后加第八种可视化时
+        # 这里和 _cycle_viz 都得跟着改，是之前埋下的坑
+        if self._viz_style < len(self._viz_methods) - 1:
             # 柱子颜色跟皮肤走：深底用明亮柱、亮底用深色柱、透明底用中间调
             pal = SKIN["bars"]
             idx = int((i/n * len(pal) + self._hue_offset * len(pal)) % len(pal))
@@ -1877,12 +2021,40 @@ class CassettePlayer(QWidget):
             return QColor(min(255,int((rf+cm)*255)), min(255,int((gf+cm)*255)),
                           min(255,int((bf+cm)*255)))
 
+    def _rainbow_color(self, i, t, n):
+        """频段彩虹：低频到高频走一段连续色相，整段都避开机身色相。
+
+        直接铺满 0→1 会在橙红机身上让红橙段整个消失 —— 和底色同一色相，
+        柱子等于画在柱子上。所以先取机身色相，把色相带起点挪到它的
+        反方向，宽度控制在半圈以内，两端都不会绕回机身色。
+        中性机身（炭黑）没有需要躲的色相，直接铺满。
+        """
+        base = _skin_hue()
+        if base is None:
+            hue = (i / max(1, n-1)) * 0.92
+        else:
+            hue = ((base + 0.38) % 1.0) + 0.50 * (i / max(1, n-1))
+        hue = (hue + self._hue_offset * 0.05) % 1.0
+
+        if _on_light_body():
+            # 亮底上必须把明度压下去才有足够对比，同时把饱和度提上来，
+            # 否则彩虹在米色机身上会灰成一片（试过 0.60/0.52，偏脏）
+            sat, val = 0.72, 0.44 + t * 0.20
+        else:
+            sat, val = 0.84, 0.78 + t * 0.22
+        r, g, b = colorsys.hsv_to_rgb(hue, sat, min(1.0, val))
+        return QColor(int(r*255), int(g*255), int(b*255))
+
     def _draw_spectrum(self, p, sx, ex, base_y, max_h, s):
         # 空风格：什么都不画（Source 覆写会负责清掉旧画面）
         if self._viz_style < 0:
             return
 
         tw = ex-sx; n = min(60, len(self._bars)); self._bar_count = n
+
+        # 整体呼吸：副歌时可视化区微微"胀"起来，安静段收一口气（约 ±3.5%）。
+        # 幅度必须很小，大了就成了呼吸灯，抢柱子本身的动。
+        max_h = max_h * (0.965 + 0.075 * max(0.0, min(1.0, self._breath)))
 
         # 【修复】：使用动态长度，防止以后增删方法时越界
         method_index = self._viz_style % len(self._viz_methods)
@@ -1902,6 +2074,12 @@ class CassettePlayer(QWidget):
             # ——被误认为双影。这里降到 c+30/alpha120/高度12%，只留立体感。
             p.setBrush(QColor(min(c.red()+30,255),min(c.green()+30,255),min(c.blue()+30,255),120))
             p.drawRoundedRect(QRectF(bx,by,bw,max(2,int(bh*0.12))), 2, 2)
+            # 峰值保持：柱顶上方一条细线，停一下再缓缓落下来。
+            # 只有明显高于当前柱才画，否则会和柱顶重合成脏边。
+            pk = int(self._peaks[i] * max_h)
+            if pk > bh + 4:
+                p.setBrush(QColor(c.red(),c.green(),c.blue(),215))
+                p.drawRoundedRect(QRectF(bx, base_y-pk, bw, max(1.5, 1.8*s)), 1, 1)
 
     def _draw_radar(self, p, sx, ex, base_y, max_h, s, n, tw):
         cx=(sx+ex)/2; cy=base_y-max_h/2-int(10*s)
@@ -1946,6 +2124,13 @@ class CassettePlayer(QWidget):
             p.drawRoundedRect(QRectF(bx,cy-bh,bw,max(2*s,int(bh*0.12))),1,1)
             p.setBrush(QColor(c.red(),c.green(),c.blue(),120))
             p.drawRoundedRect(QRectF(bx,cy,bw,bh),1,1)
+            # 峰值保持：镜像画法，上下各一条细线
+            pk = int(self._peaks[i]*hh)
+            if pk > bh + 4:
+                lh_peak = max(1.5, 1.6*s)
+                p.setBrush(QColor(c.red(),c.green(),c.blue(),200))
+                p.drawRoundedRect(QRectF(bx, cy-pk, bw, lh_peak),1,1)
+                p.drawRoundedRect(QRectF(bx, cy+pk-lh_peak, bw, lh_peak),1,1)
         p.setPen(QPen(QColor(255,255,255,40),1))
         p.drawLine(QPointF(sx,cy),QPointF(ex,cy))
 
@@ -2265,9 +2450,17 @@ class CassettePlayer(QWidget):
         self._transition    = self._TRANS_FRAMES
         self._title_slide_x = self.width() * 0.25
 
+    def _cycle_color_mode(self):
+        """按 C：柱子配色在「跟随皮肤」与「频段彩虹」之间切换，并记住选择。"""
+        self._color_mode = 1 - getattr(self, "_color_mode", 0)
+        self._settings.setValue("color_mode", self._color_mode)
+        print(f"[配色] {'频段彩虹' if self._color_mode else '跟随皮肤'}", flush=True)
+        self.repaint()
+
     def _cycle_viz(self):
         # -1(空) → 0 → 1 → ... → 6 → -1(空)，循环 8 档
-        self._viz_style = -1 if self._viz_style >= 6 else self._viz_style + 1
+        last = len(self._viz_methods) - 1
+        self._viz_style = -1 if self._viz_style >= last else self._viz_style + 1
         # repaint() 同步整幅重绘，强制每个像素都用新帧覆写。
         self._particles = []             # 清除粒子位置缓存
         if hasattr(self, '_ptw'):
@@ -2654,6 +2847,8 @@ class CassettePlayer(QWidget):
         elif k == Qt.Key.Key_B:     self._cycle_body_material()
         elif k == Qt.Key.Key_L:     self._toggle_sidebar()
         elif k == Qt.Key.Key_R:     self._cycle_play_mode()
+        elif k == Qt.Key.Key_C:     self._cycle_color_mode()
+        elif k == Qt.Key.Key_V:     self._cycle_viz()
         elif k == Qt.Key.Key_Slash: self._focus_search()      # “/” 直接搜
         elif k == Qt.Key.Key_Escape:                          # 收侧边栏 / 退搜索
             if not self._escape():
