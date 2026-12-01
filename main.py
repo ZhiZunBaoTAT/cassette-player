@@ -36,6 +36,32 @@ from mutagen.mp3 import MP3
 
 
 # ════════════════════════════════════════════════════════════
+#  机身材质
+#  "orange"    —— 亮橙红实色机身（当前）：不透明，锐利，残影无藏身处。
+#  "wallpaper" —— 把窗口背后的桌面像素烤进机身：看得见壁纸，机身内部
+#                 仍然完全不透明（alpha=255），WindowServer 无从混合。
+#  "solid"     —— 浅灰纯色机身。
+#  BODY_TINT_ALPHA 是盖在壁纸上的雾，越大越"实"、壁纸越淡。
+# ════════════════════════════════════════════════════════════
+BODY_MATERIAL   = "orange"
+BODY_TINT_ALPHA = 205
+
+# 橙红机身的三个深浅（按 T 键切换）：(名字, 顶部, 中部, 底部)
+ORANGE_VARIANTS = [
+    ("亮橙红", (255, 116, 76), (255, 88, 50), (234, 58, 22)),
+    ("更亮",   (255, 136, 100), (255, 106, 66), (243, 78, 40)),
+    ("更浓",   (250, 100, 64), (236, 70, 38), (206, 46, 16)),
+]
+
+
+def _ink(alpha=235):
+    """机身前景文字/图标的墨色：橙底用米白，浅色底用深灰。"""
+    if BODY_MATERIAL == "orange":
+        return QColor(255, 246, 232, alpha)
+    return QColor(45, 50, 58, alpha)
+
+
+# ════════════════════════════════════════════════════════════
 #  LRC 解析器
 # ════════════════════════════════════════════════════════════
 
@@ -335,6 +361,11 @@ class CassettePlayer(QWidget):
         self.audio._auto_next_cb = self._auto_next
 
         self._settings = QSettings("CassettePlayer", "CassettePlayer")
+        # 机身的"实"度：越大越实、壁纸越淡（按 T 键循环切换并记住）
+        self._body_tint = int(self._settings.value("body_tint", BODY_TINT_ALPHA))
+        self._orange_idx = int(self._settings.value("orange_idx", 0))
+        # 本版固定为橙红机身：不吃 body_material 的历史持久化，
+        # 免得旧配置（wallpaper/solid）把默认外观顶掉；运行时按 B 仍可临时切换。
 
         # ── 可视化 ──
         self._viz_style       = int(self._settings.value("viz_style", 0))
@@ -397,6 +428,11 @@ class CassettePlayer(QWidget):
         self._resize_corner = None
         self._seeking       = False
 
+        # ── 机身底图（窗口背后的桌面像素，用于"透出壁纸"的不透明机身）──
+        self._backdrop      = None
+        self._backdrop_t    = 0.0
+        self._backdrop_pos  = None
+
         # ── 歌曲信息 ──
         self._track_title  = "未播放"
         self._track_artist = "请打开音乐文件夹"
@@ -433,6 +469,105 @@ class CassettePlayer(QWidget):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._refresh_backdrop(force=True)
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        # CassettePlayer 本身不动，窗口移动由 MainWindow.moveEvent 负责刷新底图
+
+    # ════════════════════════════════════════════════════════
+    #  机身底图：抓窗口背后的桌面像素
+    # ════════════════════════════════════════════════════════
+
+    def _refresh_backdrop(self, force=False):
+        """抓一张"窗口背后（不含本窗口）"的桌面像素，画进机身当底。
+
+        为什么要烤进机身：柱子的主体 alpha=240、光晕 alpha=80/30，都是
+        半透明像素。机身底若透明，这些半透明像素就会让 WindowServer
+        每帧和背后内容重新混合——上一帧的柱子就藏在这些半透明里，
+        表现为形状和柱子一模一样的双影/残影。
+        先落一层不透明底，柱子的半透明像素叠上去后 alpha 仍是 255，
+        整个机身零半透明像素，合成器没有可混合的东西，残影无从产生。
+        同时壁纸是真实像素，清晰，不糊。
+        """
+        now = time.monotonic()
+        if not force and now - self._backdrop_t < 0.10:
+            return
+        self._backdrop_t = now
+        try:
+            if not self.isVisible() or self.width() < 60 or self.height() < 60:
+                return
+            import objc, Quartz
+            from ctypes import c_void_p
+            from AppKit import NSBitmapImageRep
+
+            w, h = self.width(), self.height()
+            s  = w / 680.0
+            mg = int(18 * s)
+            bw, bh = w - mg * 2, h - mg * 2
+            nsv = objc.objc_object(c_void_p=int(self.winId()))
+            nsw = nsv.window()
+            if nsw is None:
+                return
+            gp = self.mapToGlobal(self.rect().topLeft())
+            img = Quartz.CGWindowListCreateImage(
+                Quartz.CGRectMake(gp.x() + mg, gp.y() + mg, bw, bh),
+                Quartz.kCGWindowListOptionOnScreenBelowWindow, nsw.windowNumber(),
+                Quartz.kCGWindowImageBoundsIgnoreFraming |
+                Quartz.kCGWindowImageBestResolution)
+            if img is None:
+                return
+            rep = NSBitmapImageRep.alloc().initWithCGImage_(img)
+            png = rep.representationUsingType_properties_(4, None)   # NSPNG
+            q = QImage.fromData(bytes(png)) if png is not None else None
+            if q is not None and not q.isNull():
+                self._backdrop = q
+                self._backdrop_pos = (gp.x(), gp.y(), w, h)
+        except Exception:
+            # 抓不到就退化成纯色机身，绝不因为底图失败而影响播放
+            pass
+
+    # 机身"实"度预设：数字是盖在壁纸上的雾的 alpha，越大越实
+    _TINT_STEPS = [(235, "纯色感·最清晰"), (205, "很实·壁纸很淡"),
+                   (178, "中等"), (145, "偏透"), (108, "很透·壁纸明显")]
+
+    def _cycle_body_tint(self):
+        """按 T：橙色机身循环深浅；其它材质循环透明度。都会记住选择。"""
+        if BODY_MATERIAL == "orange":
+            self._orange_idx = (self._orange_idx + 1) % len(ORANGE_VARIANTS)
+            self._settings.setValue("orange_idx", self._orange_idx)
+            print(f"[机身] {ORANGE_VARIANTS[self._orange_idx][0]}", flush=True)
+            self.update()
+            return
+        vals = [v for v, _ in self._TINT_STEPS]
+        try:
+            i = vals.index(self._body_tint)
+        except ValueError:
+            i = -1
+        i = (i + 1) % len(vals)
+        self._body_tint = vals[i]
+        self._settings.setValue("body_tint", self._body_tint)
+        print(f"[机身] {self._TINT_STEPS[i][1]}  (tint={self._body_tint})", flush=True)
+        self.update()
+
+    def _cycle_body_material(self):
+        """按 B：三种机身循环切换，并记住选择。
+
+        orange    —— 亮橙红实色（不透明，锐利）
+        wallpaper —— 透出壁纸（把桌面像素烤进机身，内部仍不透明）
+        solid     —— 浅灰纯色
+        """
+        order = ["orange", "wallpaper", "solid"]
+        names = {"orange": "橙红实色", "wallpaper": "透明壁纸", "solid": "浅灰实色"}
+        cur = globals().get("BODY_MATERIAL", "orange")
+        i = order.index(cur) if cur in order else 0
+        nxt = order[(i + 1) % len(order)]
+        globals()["BODY_MATERIAL"] = nxt
+        self._settings.setValue("body_material", nxt)
+        if nxt == "wallpaper":
+            self._refresh_backdrop(force=True)   # 立刻抓一次当前桌面
+        print(f"[机身] {names[nxt]}", flush=True)
+        self.update()
 
     def repaint_clean(self):
         """窗口失焦后重新激活时调用：立刻用当前帧整幅覆写。
@@ -568,6 +703,10 @@ class CassettePlayer(QWidget):
         target_frac = 1.0 if self._sidebar_open else 0.0
         self._sidebar_frac += (target_frac - self._sidebar_frac) * 0.18
 
+        # ── 壁纸底图定期刷新（桌面内容会变；拖动/缩放由事件即时刷新）──
+        if BODY_MATERIAL == "wallpaper" and time.monotonic() - self._backdrop_t > 1.2:
+            self._refresh_backdrop()
+
         # 用 repaint() 代替 update()：同步全量绘制，绕过 Qt 脏区域合并。
         # update() 在 resize 期间会被合并为部分区域更新，导致旧帧像素残留（残影）。
         self.repaint()
@@ -600,9 +739,11 @@ class CassettePlayer(QWidget):
     # ════════════════════════════════════════════════════════
 
     def paintEvent(self, event):
-        """离屏 QPixmap → CompositionMode_Source 覆写。
-        pixmap 底色用 alpha=1 而非 0——视觉等同透明但 CoreGraphics
-        不会因 alpha=0 跳过合成，每帧像素都被强制替换。"""
+        """离屏 QImage（纯 CPU 内存）→ CompositionMode_Source 整幅覆写。
+
+        macOS 上 QPixmap 由 IOSurface 支持，半透明像素会在其中跨帧累积，
+        形成上一帧残影。QImage 是纯内存、每帧全新，不参与任何 GPU 合成
+        缓存；画完再用 Source 一次性覆写到窗口，杜绝残影。"""
         w, h = self.width(), self.height()
         s    = w / 680
         mg   = int(18 * s)
@@ -610,7 +751,7 @@ class CassettePlayer(QWidget):
         bw   = w - mg * 2
         bh   = h - mg * 2
 
-        pix = QPixmap(w, h)
+        pix = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
         pix.fill(Qt.GlobalColor.transparent)
 
         p = QPainter(pix)
@@ -632,6 +773,42 @@ class CassettePlayer(QWidget):
 
         p.save()
         p.setClipPath(body)
+
+        # ── 机身底：把"窗口背后的桌面"烤进机身，机身内部全不透明 ──
+        # 这是解决双影的关键，不是又一个补丁：
+        #   柱子是用 alpha=240 的主体 + alpha=80/30 的光晕画的，这些像素本身
+        #   是半透明的。机身底若是透明的，它们就以半透明状态进入窗口，而
+        #   WindowServer 每帧都要把半透明像素和"背后内容"重新混合——半透明
+        #   像素正是上一帧能藏身的地方，残影形状也就正好是柱子的形状。
+        #   把真实桌面像素先画成**不透明**底（alpha=255），柱子的 240/80/30
+        #   叠在它上面后 alpha 仍是 255，整个机身没有一个半透明像素，
+        #   合成器没有可混合的东西，残影从结构上不可能出现。
+        #   视觉上壁纸照样透出来，而且是清晰的原像素，不是模糊的毛玻璃。
+        if BODY_MATERIAL == "orange":
+            # 亮橙红机身：实色、不透明。机身内每个像素 alpha=255，
+            # WindowServer 没有半透明像素可混合 → 残影在结构上不可能出现。
+            c0, c1, c2 = ORANGE_VARIANTS[self._orange_idx][1:]
+            body_grad = QLinearGradient(0, mg, 0, cb)
+            body_grad.setColorAt(0.00, QColor(c0[0], c0[1], c0[2], 255))
+            body_grad.setColorAt(0.45, QColor(c1[0], c1[1], c1[2], 255))
+            body_grad.setColorAt(1.00, QColor(c2[0], c2[1], c2[2], 255))
+            p.fillPath(body, body_grad)
+        elif BODY_MATERIAL == "solid":
+            body_grad = QLinearGradient(0, mg, 0, cb)
+            body_grad.setColorAt(0.0, QColor(247, 248, 251, 255))
+            body_grad.setColorAt(0.6, QColor(238, 240, 245, 255))
+            body_grad.setColorAt(1.0, QColor(226, 229, 236, 255))
+            p.fillPath(body, body_grad)
+        else:
+            if self._backdrop is None:
+                self._refresh_backdrop(force=True)
+            if self._backdrop is not None:
+                p.drawImage(QRectF(mg, mg, bw, bh), self._backdrop)
+            else:
+                p.fillPath(body, QColor(238, 240, 245, 255))
+            # 极薄一层雾：压住壁纸存在感，前景文字和柱子保持清晰（不模糊）
+            p.fillPath(body, QColor(245, 247, 251, self._body_tint))
+        p.setPen(Qt.PenStyle.NoPen)
 
         self._draw_bevels(p, mg, cb, bw, bh, s)
         self._draw_texture(p, mg, cb, bw, bh, s)
@@ -668,18 +845,14 @@ class CassettePlayer(QWidget):
         p.restore()
         p.end()
 
-        # ── 先清空 widget 为全透明，再整幅绘制新帧 ──
-        # 关键：绝不能用 fillRect(不透明黑) 打底。macOS 透明窗口上那层黑
-        # 在切换效果时擦不掉，会作为"深色残影"留在旧效果画过的位置
-        # （白底看得见、黑底看不见，正是它的特征）。
-        # Clear 模式直接把目标像素清零为全透明，不依赖源 alpha，
-        # 因此不会留下任何底色；随后 Source 覆写把新帧的每个像素
-        # （含半透明机身与透明区）原样替换上去。
+        # ── 整幅覆写：只用 Source，不用 Clear ──
+        # macOS 上窗口 backing store 是 IOSurface。Clear 把像素写成 alpha=0，
+        # CoreAnimation 会把这些像素当"透明、跳过合成"，于是旧帧像素留在
+        # 合成结果里 = 残影。Source 则是把 QImage 的每个像素（含 alpha=0 的
+        # 透明区）原样替换上去，不依赖 GPU 的透明跳过逻辑，因此不会残留。
         real = QPainter(self)
-        real.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-        real.fillRect(self.rect(), QColor(0, 0, 0, 0))
         real.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        real.drawPixmap(0, 0, pix)
+        real.drawImage(0, 0, pix)
         real.end()
 
     # ──────────────────────────────────────────────────────────
@@ -752,8 +925,10 @@ class CassettePlayer(QWidget):
         p.fillPath(trap(tl_x+int(2*s), tr_x-int(2*s), bl_x, br_x,
                         top_y+int(3*s), bot_y+int(4*s), cr), QColor(0,0,0,40))
         lp = trap(tl_x, tr_x, bl_x, br_x, top_y, bot_y, cr)
-        p.fillPath(lp, QColor(72, 64, 50, 160))
-        p.setPen(QPen(QColor(180,170,140,90),1)); p.drawPath(lp)
+        p.fillPath(lp, QColor(255, 244, 226, 246) if BODY_MATERIAL == 'orange'
+                    else QColor(72, 64, 50, 160))
+        p.setPen(QPen(QColor(198,158,116,120) if BODY_MATERIAL == 'orange'
+                      else QColor(180,170,140,90), 1)); p.drawPath(lp)
         p.fillPath(trap(tl_x+int(2*s), tr_x-int(2*s), bl_x+int(4*s), br_x-int(4*s),
                         top_y+int(1*s), top_y+int(8*s), int(5*s)), QColor(255,255,255,35))
         gg = QLinearGradient(0, top_y, 0, bot_y)
@@ -762,7 +937,8 @@ class CassettePlayer(QWidget):
         p.fillPath(trap(tl_x, tr_x, bl_x, br_x, top_y, bot_y, cr), gg)
 
         # 装饰横线
-        p.setPen(QPen(QColor(200,190,160,50), max(1,int(s))))
+        p.setPen(QPen(QColor(178,136,98,70) if BODY_MATERIAL == 'orange'
+                      else QColor(200,190,160,50), max(1,int(s))))
         for i in range(2):
             ly = top_y + int(22*s) + i*int(20*s)
             p.drawLine(int(bl_x+int(16*s)), ly, int(br_x-int(16*s)), ly)
@@ -777,7 +953,7 @@ class CassettePlayer(QWidget):
 
         # TYPE II / C-60
         p.setFont(QFont("Consolas", max(7, int(8*s))))
-        p.setPen(QColor(200,190,160,60))
+        p.setPen(QColor(158,120,86,175) if BODY_MATERIAL == 'orange' else QColor(200,190,160,60))
         p.drawText(QRectF(bl_x+int(20*s), bot_y-int(16*s), int(60*s), int(13*s)),
                    Qt.AlignmentFlag.AlignLeft, "TYPE Ⅱ  C-60")
 
@@ -794,9 +970,10 @@ class CassettePlayer(QWidget):
             p.setPen(QPen(QColor(255,255,255,40),1)); p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(QRectF(cx0,cy0,cs,cs), 5, 5)
         else:
-            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(100,90,70,60))
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(200,168,132,110) if BODY_MATERIAL == 'orange'
+                                                 else QColor(100,90,70,60))
             p.drawRoundedRect(QRectF(cx0,cy0,cs,cs), 5, 5)
-            p.setPen(QColor(150,140,120,80))
+            p.setPen(QColor(150,112,78,140) if BODY_MATERIAL == 'orange' else QColor(150,140,120,80))
             p.setFont(QFont("Segoe UI Emoji", max(10,int(16*s))))
             p.drawText(QRectF(cx0,cy0,cs,cs), Qt.AlignmentFlag.AlignCenter, "♫")
 
@@ -804,12 +981,14 @@ class CassettePlayer(QWidget):
         tx0 = cx0 + cs + int(8*s) + self._title_slide_x
         tw  = br_x - int(16*s) - tx0
         tf  = QFont("Microsoft YaHei", max(11, int(15*s))); tf.setBold(True)
-        p.setFont(tf); p.setPen(QColor(240,235,220,220))
+        p.setFont(tf); p.setPen(QColor(76, 52, 30, 245) if BODY_MATERIAL == 'orange'
+                                else QColor(240,235,220,220))
         p.save(); p.setClipRect(QRectF(cx0+cs+int(4*s), top_y, tr_x-cx0-cs-int(4*s), label_h))
         p.drawText(QRectF(tx0, top_y+int(6*s), tw, int(22*s)),
                    Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter, self._track_title)
         af = QFont("Microsoft YaHei", max(9, int(12*s)))
-        p.setFont(af); p.setPen(QColor(200,190,170,180))
+        p.setFont(af); p.setPen(QColor(120, 90, 60, 215) if BODY_MATERIAL == 'orange'
+                                else QColor(200,190,170,180))
         p.drawText(QRectF(tx0, top_y+int(30*s), tw, int(20*s)),
                    Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter, self._track_artist)
         p.restore()
@@ -841,11 +1020,11 @@ class CassettePlayer(QWidget):
                 # 当前行：高亮
                 font_sz = max(9, int(13*s)); fnt = QFont("Microsoft YaHei", font_sz)
                 fnt.setBold(True); p.setFont(fnt)
-                p.setPen(QColor(240, 220, 160, 220))
+                p.setPen(QColor(255, 250, 240, 235) if BODY_MATERIAL == 'orange' else QColor(240, 220, 160, 220))
             else:
                 font_sz = max(8, int(11*s)); p.setFont(QFont("Microsoft YaHei", font_sz))
                 alpha   = 80 if abs(offset) == 2 else 120
-                p.setPen(QColor(200, 190, 160, alpha))
+                p.setPen(_ink(alpha) if BODY_MATERIAL == 'orange' else QColor(200, 190, 160, alpha))
             p.drawText(QRectF(mg+int(30*s), ly - line_h/2, w-mg*2-int(60*s), line_h),
                        Qt.AlignmentFlag.AlignCenter|Qt.AlignmentFlag.AlignVCenter, text)
         p.restore()
@@ -989,11 +1168,11 @@ class CassettePlayer(QWidget):
 
         if self.audio.playing:
             breath = 0.35 + 0.65 * math.sin(self._led_phase)
-            base   = QColor(80, 220, 100)
+            base   = QColor(255, 240, 206) if BODY_MATERIAL == 'orange' else QColor(80, 220, 100)
             alpha  = int(100 + breath * 155)
             label  = "PLAY"
         else:
-            base  = QColor(255, 160, 50)
+            base  = QColor(255, 198, 152) if BODY_MATERIAL == 'orange' else QColor(255, 160, 50)
             alpha = 140
             label = "PAUSE"
 
@@ -1034,7 +1213,9 @@ class CassettePlayer(QWidget):
         for i, (bx,by_,bs,sym) in enumerate(btns):
             r = QRectF(bx, by_, bs, bs)
             self._btn_regions.append(r)
-            p.setPen(QColor(255,255,255,255) if self._btn_hover==i else QColor(180,180,180,180))
+            p.setPen(QColor(255,255,255,255) if self._btn_hover==i
+                    else (QColor(255,242,224,220) if BODY_MATERIAL == 'orange'
+                          else QColor(180,180,180,180)))
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, sym)
 
     # ──────────────────────────────────────────────────────────
@@ -1055,7 +1236,7 @@ class CassettePlayer(QWidget):
         self._mode_btn_rect = QRectF(cx - sz//2, cy - sz//2, sz, sz)
         hovered = (hasattr(self,'_mode_hover') and self._mode_hover)
         p.setFont(QFont("Segoe UI Symbol", max(7, int(11*s))))
-        p.setPen(QColor(255,255,255,220) if hovered else QColor(150,160,150,160))
+        p.setPen(QColor(255,250,240,235) if hovered else _ink(150))
         p.drawText(self._mode_btn_rect, Qt.AlignmentFlag.AlignCenter, icon)
 
     # ──────────────────────────────────────────────────────────
@@ -1118,14 +1299,14 @@ class CassettePlayer(QWidget):
         fh = int(bh_*vol)
         if fh > 0:
             fg = QLinearGradient(0, by_+bh_-fh, 0, by_+bh_)
-            fg.setColorAt(0, QColor(180,220,180,200)); fg.setColorAt(1, QColor(100,180,100,160))
+            fg.setColorAt(0, QColor(255,225,170,235)); fg.setColorAt(1, QColor(255,190,110,205))
             p.setBrush(fg)
             p.drawRoundedRect(QRectF(bx, by_+bh_-fh, bw_, fh), 3, 3)
         ky = by_ + bh_ - fh
         p.setBrush(QColor(220,230,220,230))
         p.drawEllipse(QPointF(bx+bw_/2, ky), int(5*s), int(5*s))
         p.setFont(QFont("Consolas", max(7,int(8*s))))
-        p.setPen(QColor(180,200,180,120))
+        p.setPen(_ink(150))
         p.drawText(QRectF(bx-int(6*s), by_+bh_+int(3*s), bw_+int(12*s), int(14*s)),
                    Qt.AlignmentFlag.AlignCenter, f"{int(vol*100)}")
 
@@ -1142,8 +1323,8 @@ class CassettePlayer(QWidget):
             sec = ms//1000; return f"{sec//60:02d}:{sec%60:02d}"
 
         p.setFont(QFont("Consolas", max(9,int(12*s))))
-        # 浅色壁纸上用深色文字，保证透明机身里时间仍可读
-        p.setPen(QColor(45, 50, 58, 235))
+        # [ChatGPT 诊断] 透明机身+浅色壁纸，用深色文字
+        p.setPen(_ink(235))
         p.drawText(QRectF(wsx-int(70*s), prog_y-int(12*s), int(65*s), int(20*s)),
                    Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter, _fmt(pos_ms))
         p.drawText(QRectF(wex+int(5*s), prog_y-int(12*s), int(65*s), int(20*s)),
@@ -1153,7 +1334,7 @@ class CassettePlayer(QWidget):
         ph = int(4*s)
         self._progress_rect = QRectF(wsx, prog_y, wtw, ph)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255,255,255,30))
+        p.setBrush(QColor(255,246,232,70) if BODY_MATERIAL == 'orange' else QColor(255,255,255,30))
         p.drawRoundedRect(self._progress_rect, 2, 2)
 
         frac = 0.0
@@ -1161,7 +1342,7 @@ class CassettePlayer(QWidget):
             frac = min(pos_ms/dur, 1.0)
             fw   = int(self._progress_rect.width()*frac)
             if fw > 0:
-                p.setBrush(QColor(220,200,150,180))
+                p.setBrush(QColor(255,249,238,240) if BODY_MATERIAL == 'orange' else QColor(220,200,150,180))
                 p.drawRoundedRect(QRectF(self._progress_rect.x(),
                                          self._progress_rect.y(), fw, ph), 2, 2)
             dot_x = self._progress_rect.x() + self._progress_rect.width()*frac
@@ -1179,10 +1360,10 @@ class CassettePlayer(QWidget):
             diamond.lineTo(dot_x,        dot_y + dr)
             diamond.lineTo(dot_x - dr,   dot_y)
             diamond.closeSubpath()
-            p.setBrush(QColor(255, 100, 130, 230))
+            p.setBrush(QColor(255,250,242,250) if BODY_MATERIAL == 'orange' else QColor(255, 100, 130, 230))
             p.drawPath(diamond)
             # 高光
-            p.setBrush(QColor(255, 200, 210, 160))
+            p.setBrush(QColor(255,255,255,210) if BODY_MATERIAL == 'orange' else QColor(255, 200, 210, 160))
             p.drawEllipse(QPointF(dot_x - dr*0.25, dot_y - dr*0.35), dr*0.3, dr*0.3)
 
         # 拖拽气泡
@@ -1210,8 +1391,13 @@ class CassettePlayer(QWidget):
 
     def _bar_color(self, i, t, n):
         if self._viz_style < 6:
-            pal = [(185,150,145),(200,180,165),(155,170,150),(145,155,175),
-                   (170,165,180),(180,160,155),(160,170,170),(190,175,160)]
+            if BODY_MATERIAL == "orange":
+                # 橙红机身：柱子用米白→暖金，与橙底协调且对比清晰
+                pal = [(255,243,224),(255,232,198),(252,222,182),(255,238,208),
+                       (248,226,190),(255,235,206),(250,220,184),(255,240,214)]
+            else:
+                pal = [(185,150,145),(200,180,165),(155,170,150),(145,155,175),
+                       (170,165,180),(180,160,155),(160,170,170),(190,175,160)]
             idx = int((i/n * len(pal) + self._hue_offset * len(pal)) % len(pal))
             r,g,b = pal[idx]; sc = 0.6 + t*0.4
             return QColor(min(255,int(r*sc)), min(255,int(g*sc)), min(255,int(b*sc)))
@@ -1248,8 +1434,11 @@ class CassettePlayer(QWidget):
             for alpha,pad in [(30,3),(80,1),(240,0)]:
                 p.setBrush(QColor(c.red(),c.green(),c.blue(),alpha))
                 p.drawRoundedRect(QRectF(bx-pad, by-pad*2, bw+pad*2, bh+pad*3), 2, 2)
-            p.setBrush(QColor(min(c.red()+80,255),min(c.green()+80,255),min(c.blue()+80,255),200))
-            p.drawRoundedRect(QRectF(bx,by,bw,max(3,int(bh*0.25))), 2, 2)
+            # 高光：温和提亮一点即可。原来 c+80/alpha200/高度25% 会把柱顶
+            # 提成接近纯白，在浅色背景下看起来像"白色柱子叠在深色柱子上"
+            # ——被误认为双影。这里降到 c+30/alpha120/高度12%，只留立体感。
+            p.setBrush(QColor(min(c.red()+30,255),min(c.green()+30,255),min(c.blue()+30,255),120))
+            p.drawRoundedRect(QRectF(bx,by,bw,max(2,int(bh*0.12))), 2, 2)
 
     def _draw_radar(self, p, sx, ex, base_y, max_h, s, n, tw):
         cx=(sx+ex)/2; cy=base_y-max_h/2-int(10*s)
@@ -1289,8 +1478,9 @@ class CassettePlayer(QWidget):
             t=self._bars[i]; bh=max(2*s,int(t*hh)); bx=sx+i*cw; c=self._bar_color(i,t,n)
             p.setBrush(QColor(c.red(),c.green(),c.blue(),200))
             p.drawRoundedRect(QRectF(bx,cy-bh,bw,bh),1,1)
-            p.setBrush(QColor(min(c.red()+60,255),min(c.green()+60,255),min(c.blue()+60,255),140))
-            p.drawRoundedRect(QRectF(bx,cy-bh,bw,max(2*s,int(bh*0.3))),1,1)
+            # 温和柱顶高光（原 +60/高度30% 在浅底上过于发白）
+            p.setBrush(QColor(min(c.red()+30,255),min(c.green()+30,255),min(c.blue()+30,255),110))
+            p.drawRoundedRect(QRectF(bx,cy-bh,bw,max(2*s,int(bh*0.12))),1,1)
             p.setBrush(QColor(c.red(),c.green(),c.blue(),120))
             p.drawRoundedRect(QRectF(bx,cy,bw,bh),1,1)
         p.setPen(QPen(QColor(255,255,255,40),1))
@@ -1499,19 +1689,13 @@ class CassettePlayer(QWidget):
     def _cycle_viz(self):
         # -1(空) → 0 → 1 → ... → 6 → -1(空)，循环 8 档
         self._viz_style = -1 if self._viz_style >= 6 else self._viz_style + 1
-        # 关键：必须用 repaint() 而不是 update()。
-        # update() 只把 widget 加入重绘队列、由 Qt 合并脏区域，切换效果这一帧
-        # 旧效果画过的位置可能不被判定为脏 → backing store 里的旧像素没被覆盖，
-        # 表现为"上一个可视化效果的深色残影"（白底看得见、黑底看不见）。
-        # repaint() 同步整幅重绘，强制每个像素都用新帧覆写，彻底消除残影。
+        # repaint() 同步整幅重绘，强制每个像素都用新帧覆写。
         self._particles = []             # 清除粒子位置缓存
         if hasattr(self, '_ptw'):
             del self._ptw                # 强制下次重建粒子
         self.repaint()
-        # 【残影终局修复】透明窗口上，Qt 重绘了 backing store，但 WindowServer
-        # 的合成 surface 仍缓存着旧帧，旧效果的半透明像素就留在屏幕上。
-        # 实测 resize(±1px) 或 hide/show 会强制重建 surface、丢弃缓存。
-        # 这里在切换完成后异步做一次微型 resize，彻底清掉缓存残影。
+        # 透明窗口上 repaint 只更新 backing store，合成 surface 仍缓存旧帧。
+        # resize ±1px 强制重建 surface 丢弃缓存——这是之前验证过的清除手段。
         win = self.window()
         if win is not None and hasattr(win, 'invalidate_surface'):
             win.invalidate_surface()
@@ -1746,6 +1930,8 @@ class CassettePlayer(QWidget):
         elif k == Qt.Key.Key_Right: self._next()
         elif k == Qt.Key.Key_Left:  self._prev()
         elif k == Qt.Key.Key_M:     self._toggle_mute()
+        elif k == Qt.Key.Key_T:     self.player._cycle_body_tint()
+        elif k == Qt.Key.Key_B:     self.player._cycle_body_material()
         elif k == Qt.Key.Key_L:     self._toggle_sidebar()
         elif k == Qt.Key.Key_R:     self._cycle_play_mode()
         elif k == Qt.Key.Key_Up:
@@ -1784,22 +1970,31 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._updateMask()
         self._sync_appkit_frames()
+        self.player._refresh_backdrop(force=True)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        # 拖动时壁纸要跟着换，否则机身里显示的还是旧位置的那块桌面
+        if BODY_MATERIAL == "wallpaper":
+            self.player._refresh_backdrop(force=True)
 
     def showEvent(self, event):
+        # 原生透明配置：告诉 NSWindow 此窗口透明（setOpaque_/clearColor），
+        # 这是 macOS 上让 WA_TranslucentBackground 真正生效的前提，必须保留。
+        # 但不再安装 AppKit 毛玻璃层——机身底色改由 Qt 自己画半透明纱
+        # （见 paintEvent）。原生模糊层是双影的来源，拿掉它换掉整条路径。
         super().showEvent(event)
         self._configure_native_transparency()
-        self._install_appkit_layers()
 
     def changeEvent(self, event):
-        """窗口从后台切回时，强制刷新 NSWindow 的 layer + 重绘 widget。
-        macOS 会缓存 layer 内容，切回瞬间若 layer 未失效，会显示旧帧残影。"""
+        """窗口从后台切回时，强制刷新 NSWindow layer + 重绘 widget。
+        macOS 会缓存 layer 内容，切回瞬间若不失效会显示旧帧残影。"""
         super().changeEvent(event)
         if event.type() in (QEvent.Type.WindowActivate,
                             QEvent.Type.Show):
             self._invalidate_layer()
             self.player.repaint_clean()
             self.invalidate_surface()   # 重建合成 surface，丢弃缓存残影
-            # 延后一帧再刷一次：激活动画结束后 layer 可能又被系统重设
             QTimer.singleShot(80, self._invalidate_layer)
             QTimer.singleShot(80, self.player.repaint_clean)
 
@@ -1902,10 +2097,11 @@ class MainWindow(QMainWindow):
             effect.setState_(NSVisualEffectStateActive)
             effect.setWantsLayer_(True)
             self._round_layer(effect, radius)
-            # 峰哥要"完全透明"——壁纸 100% 清晰，不要玻璃模糊层。
-            # 保留视图实例但隐藏它：图层结构与圆角裁剪仍在，需要时
-            # 把 setHidden_(False) 改回即可恢复毛玻璃。
-            effect.setHidden_(True)
+            # 启用毛玻璃，给机身一点通透的层次感（壁纸仍清晰可见）。
+            # alphaValue 控制强度：0.0=完全透明，1.0=完整毛玻璃。
+            # 当前 0.22 是"轻微层次"，想更明显可往上调（如 0.35）。
+            effect.setAlphaValue_(0.22)
+            effect.setHidden_(False)
             container.addSubview_positioned_relativeTo_(effect, NSWindowBelow, qt_view)
 
             # 层 2：完全透明，不再叠加任何遮罩——峰哥要的就是诊断时
@@ -1927,13 +2123,14 @@ class MainWindow(QMainWindow):
             self._appkit_layers = None
 
     def invalidate_surface(self):
-        """强制重建 WindowServer 合成 surface，丢弃旧帧缓存。
+        """机身底色现在由 Qt 每帧整幅重画（QImage → Source 覆写），
+        不再需要 resize ±1 去重建 WindowServer 合成 surface。
 
-        透明窗口上 Qt repaint 只更新 backing store，屏幕合成层仍显示
-        旧效果的半透明残影。resize ±1px 会触发 surface 重建，是实测
-        唯一能彻底清掉残影的方法（hide/show 也行但会闪）。
+        那个土办法本身就有副作用：resize 的一瞬间新 surface 会用旧 backing
+        store 填充，屏幕上就会闪一下"上一帧"——正是被当成残留的现象；而且
+        每切一次效果窗口就抖一下。这里只做一次同步重绘。
         """
-        QTimer.singleShot(0, self._do_invalidate_surface)
+        self.player.repaint()
 
     def _do_invalidate_surface(self):
         if self._surf_invalidating:
@@ -1948,8 +2145,6 @@ class MainWindow(QMainWindow):
         # resize 会用旧 backing store 填充新 surface；必须在其 resizeEvent
         # / setMask 全部处理完后（下一事件循环）再重绘当前帧，否则屏幕
         # 会停留在「上一帧」——正是用户看到的上一帧残留。
-        # 同步 repaint 无效（会被随后到来的 resizeEvent 覆盖成空画面），
-        # 所以延迟到 0ms 之后。
         QTimer.singleShot(0, self.player.repaint)
 
     def _sync_appkit_frames(self):
