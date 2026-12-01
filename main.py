@@ -560,6 +560,9 @@ class CassettePlayer(QWidget):
 
     def __init__(self):
         super().__init__()
+        # QWidget 默认 NoFocus，键盘事件根本不会投递到这里 —— 焦点一旦拿不到，
+        # 空格/方向键/M/P/T/B/L/R 全部静默失灵。必须显式要求焦点。
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.audio = AudioEngine(self)
         self.audio._auto_next_cb = self._auto_next
 
@@ -2567,6 +2570,19 @@ class MainWindow(QMainWindow):
         # （见 paintEvent）。原生模糊层是双影的来源，拿掉它换掉整条路径。
         super().showEvent(event)
         self._configure_native_transparency()
+        # 启动就把焦点交给播放器，否则第一下空格永远没反应
+        self.player.setFocus()
+
+    def keyPressEvent(self, event):
+        """兜底：焦点不在播放器上时（点过按钮、clearFocus 之后）把按键转给它。
+
+        焦点在搜索框里则放行 —— 那时用户是在输入文字，不是在按快捷键。
+        """
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            super().keyPressEvent(event)
+            return
+        self.player.keyPressEvent(event)
 
     def changeEvent(self, event):
         """窗口从后台切回时，强制刷新 NSWindow layer + 重绘 widget。
