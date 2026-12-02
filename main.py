@@ -2769,10 +2769,15 @@ class CassettePlayer(QWidget):
 
     def contextMenuEvent(self, event):
         """右键菜单：在列表某一行上右键就针对那一首，其它地方是整体操作。"""
-        pos = event.position()
+        # QContextMenuEvent 没有 position()（那是 QMouseEvent / QSinglePointEvent
+        # 的接口），只有 pos()，返回整数 QPoint。这里写错会抛 AttributeError，
+        # 而 PyQt 的事件处理函数抛出未捕获异常会直接 qFatal —— 表现就是
+        # "右键一下，播放器整个退出"。
+        pos = event.pos()
+        posf = QPointF(pos)
         row = -1
         if (self._sidebar_frac > 0.3 and hasattr(self, "_sidebar_rect")
-                and self._sidebar_rect.contains(pos)):
+                and self._sidebar_rect.contains(posf)):
             ly = pos.y() - self._sidebar_list_y
             if ly >= 0:
                 row = self._sidebar_scroll + int(ly // self._sidebar_item_h)
@@ -3752,6 +3757,23 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    # PyQt 的默认行为是：事件处理函数里抛出的未捕获异常直接 qFatal，
+    # 整个进程消失 —— 一个摆件程序因为某个边角 bug 就"右键一下就没了"，
+    # 用户完全不知道发生了什么，也没法反馈。这里装一个标准 excepthook：
+    # PyQt 检测到已安装就不再 abort，异常被打印而不是拖垮进程。
+    def _hook(exc_type, exc, tb):
+        import traceback
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        print(text, file=sys.stderr, flush=True)
+        try:                          # 顺手落一份日志，甩不掉的偶发问题能查
+            log = Path.home() / ".cassette_player.err.log"
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except Exception:
+            pass
+
+    sys.excepthook = _hook
+
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     pal = app.palette()

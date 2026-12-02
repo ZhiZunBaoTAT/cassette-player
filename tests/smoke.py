@@ -27,10 +27,10 @@ sys.path.insert(0, ROOT)
 os.environ.setdefault("QT_PLUGIN_PATH",
                       "/opt/anaconda3/lib/python3.13/site-packages/PyQt6/Qt6/plugins")
 
-from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QSettings, Qt
+from PyQt6.QtWidgets import QApplication, QMenu
+from PyQt6.QtCore import QSettings, Qt, QPoint, QPointF, QTimer
 from PyQt6.QtTest import QTest
-from PyQt6.QtGui import QImage
+from PyQt6.QtGui import QImage, QContextMenuEvent
 
 import main as mod
 
@@ -183,6 +183,47 @@ def main():
         QTest.keyClick(p, Qt.Key.Key_BracketRight)
         pump(0.05)
         check("[ / ] 调歌词偏移", p._lrc_offset == off0 + 100, f"{p._lrc_offset}")
+
+        print("\n[5b] 右键菜单")
+        # 右键曾经直接把播放器带走：contextMenuEvent 里写成 event.position()
+        # （QContextMenuEvent 只有 pos()），而 PyQt 里事件处理函数抛出的异常
+        # 会走 qFatal —— 现象就是"右键一下，窗口整个消失"。顺带还有个
+        # QRectF.contains(QPoint) 的类型不匹配。两个都靠这里兜住。
+        def popup(x, y):
+            seen = []
+
+            def grab():
+                for wd in app.topLevelWidgets():
+                    if isinstance(wd, QMenu) and wd.isVisible():
+                        seen.append([a.text() for a in wd.actions()
+                                     if not a.isSeparator()])
+                        wd.close()
+
+            ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse,
+                                   QPoint(x, y), p.mapToGlobal(QPoint(x, y)))
+            QTimer.singleShot(500, grab)
+            app.sendEvent(p, ev)
+            pump(0.05)
+            return seen[-1] if seen else None
+
+        acts = popup(int(p.width() * 0.6), int(p.height() * 0.45))
+        check("机身右键弹出菜单", bool(acts) and "清空播放列表" in acts, str(acts))
+
+        p._sidebar_open = True
+        p._sidebar_frac = 1.0
+        pump(0.1)
+        p.repaint()
+        pump(0.05)
+        rect = getattr(p, "_sidebar_rect", None)
+        acts2 = None
+        if rect is not None:
+            ly = p._sidebar_list_y + p._sidebar_item_h * 0.5
+            acts2 = popup(int(rect.left() + rect.width() * 0.5), int(ly))
+        check("侧边栏行上右键有单曲操作",
+              bool(acts2) and "从列表移除" in acts2, str(acts2))
+        p._sidebar_open = False
+        p._sidebar_frac = 0.0
+        pump(0.05)
 
         print("\n[6] 暂停降帧")
         if os.path.isfile(demo):
