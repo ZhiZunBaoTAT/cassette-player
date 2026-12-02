@@ -28,7 +28,7 @@ os.environ.setdefault("QT_PLUGIN_PATH",
                       "/opt/anaconda3/lib/python3.13/site-packages/PyQt6/Qt6/plugins")
 
 from PyQt6.QtWidgets import QApplication, QMenu
-from PyQt6.QtCore import QSettings, Qt, QPoint, QPointF, QTimer
+from PyQt6.QtCore import QSettings, Qt, QPoint, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtGui import QImage, QContextMenuEvent
 
