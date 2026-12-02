@@ -3758,6 +3758,21 @@ def main():
     pal.setColor(pal.ColorRole.Window, QColor(10,12,20))
     app.setPalette(pal)
     w = MainWindow(); w.show()
+
+    def _bye():
+        """Cmd+Q 退出时不会走 closeEvent，这里兜一次底。
+
+        不做的话，用 Cmd+Q 的人永远存不下窗口位置 —— 而 macOS 上
+        用 Cmd+Q 结束一个后台小工具恰恰是最常见的动作。
+        """
+        try:
+            w._settings.setValue("win_geometry", w.saveGeometry())
+            w._settings.sync()
+            w.player.shutdown()
+        except Exception:
+            pass
+
+    app.aboutToQuit.connect(_bye)
     sys.exit(app.exec())
 
 if __name__ == "__main__":
