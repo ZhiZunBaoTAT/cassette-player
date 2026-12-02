@@ -26,6 +26,7 @@ from pydub import AudioSegment
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QFileDialog,
                               QMenu, QLineEdit)
+from PyQt6.QtCore    import QProcess
 from PyQt6.QtCore    import (Qt, QTimer, QRectF, QPointF, QUrl, QSettings,
                              QEasingCurve, QEvent, QLineF)
 from PyQt6.QtGui     import (QPainter, QColor, QBrush, QPen, QFont,
@@ -297,25 +298,37 @@ class LrcParser:
         lrc_path = Path(filepath).with_suffix('.lrc')
         if not lrc_path.exists():
             return []
-        lines = []
+        # 编码不能写死 utf-8。国内一大半 .lrc 是 GBK/GB18030 存的，用 utf-8
+        # 加 errors='ignore' 读出来是空字符串 —— 歌词在，但一个字都不显示，
+        # 界面上跟"这首歌没有歌词"完全一样，很容易被当成没做这个功能。
         try:
-            with open(lrc_path, encoding='utf-8', errors='ignore') as f:
-                for raw in f:
-                    raw = raw.strip()
-                    # 匹配 [mm:ss.xx] 或 [mm:ss]
-                    import re
-                    for m in re.finditer(r'\[(\d+):(\d+)(?:[.:](\d+))?\]', raw):
-                        mins  = int(m.group(1))
-                        secs  = int(m.group(2))
-                        frac  = int(m.group(3) or 0)
-                        ms    = (mins * 60 + secs) * 1000 + frac * 10
-                        text  = raw[m.end():].strip()
-                        # 去掉剩余时间标签
-                        text  = re.sub(r'\[\d+:\d+(?:[.:]\d+)?\]', '', text).strip()
-                        if text:
-                            lines.append((ms, text))
+            data = lrc_path.read_bytes()
         except Exception:
-            pass
+            return []
+        text = None
+        for enc in ("utf-8-sig", "gb18030", "big5"):
+            try:
+                text = data.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            text = data.decode("utf-8", errors="ignore")
+
+        import re
+        lines = []
+        for raw in text.splitlines():
+            raw = raw.strip()
+            # 匹配 [mm:ss.xx] 或 [mm:ss]
+            for m in re.finditer(r'\[(\d+):(\d+)(?:[.:](\d+))?\]', raw):
+                mins  = int(m.group(1))
+                secs  = int(m.group(2))
+                frac  = int(m.group(3) or 0)
+                ms    = (mins * 60 + secs) * 1000 + frac * 10
+                # 去掉剩余时间标签
+                tail  = re.sub(r'\[\d+:\d+(?:[.:]\d+)?\]', '', raw[m.end():]).strip()
+                if tail:
+                    lines.append((ms, tail))
         lines.sort(key=lambda x: x[0])
         return lines
 
@@ -599,6 +612,21 @@ class AudioEngine:
         self._playlist = [str(p) for p in paths]
         self._index    = -1
         return len(self._playlist)
+
+    def pop_index(self, idx):
+        """从歌单里删掉第 idx 首，并把当前索引移到正确的位置。
+
+        删的是当前曲目时索引指向"原来的下一首"（删到末尾就指向前一首）；
+        删的是它前面的歌时，索引要整体前移一位，否则会播错歌。
+        """
+        if not (0 <= idx < len(self._playlist)):
+            return False
+        self._playlist.pop(idx)
+        if idx < self._index:
+            self._index -= 1
+        elif idx == self._index:
+            self._index = min(idx, len(self._playlist) - 1)
+        return True
 
     def add_paths(self, paths):
         """把文件/文件夹**追加**到歌单末尾，重复的跳过，返回新增数量。
@@ -954,6 +982,9 @@ class CassettePlayer(QWidget):
         # ── 歌词 ──
         self._lrc_lines = []   # [(ms, text), ...]
         self._lrc_idx   = -1   # 当前行
+        # 歌词整体偏移（毫秒）。LRC 差半秒是常态，不同压制版本还不一样，
+        # 没有这个只能忍。正数 = 歌词提前出现。
+        self._lrc_offset = int(self._settings.value("lrc_offset", 0) or 0)
 
         # ── 音量条拖拽 ──
         self._vol_dragging = False
@@ -1420,7 +1451,8 @@ class CassettePlayer(QWidget):
 
         # ── 歌词更新 ──
         if self._lrc_lines:
-            self._lrc_idx = LrcParser.current_line(self._lrc_lines, pos)
+            self._lrc_idx = LrcParser.current_line(self._lrc_lines,
+                                                   pos + self._lrc_offset)
 
         # ── 侧边栏动画 ──
         target_frac = 1.0 if self._sidebar_open else 0.0
@@ -2736,12 +2768,67 @@ class CassettePlayer(QWidget):
         self.update()
 
     def contextMenuEvent(self, event):
-        """右键菜单：添加/清空。给"追加"和"重新来一份"两个出口。"""
+        """右键菜单：在列表某一行上右键就针对那一首，其它地方是整体操作。"""
+        pos = event.position()
+        row = -1
+        if (self._sidebar_frac > 0.3 and hasattr(self, "_sidebar_rect")
+                and self._sidebar_rect.contains(pos)):
+            ly = pos.y() - self._sidebar_list_y
+            if ly >= 0:
+                row = self._sidebar_scroll + int(ly // self._sidebar_item_h)
+            view = self._pl_indices()
+            if not (0 <= row < len(view)):
+                row = -1
+
         menu = QMenu(self)
+        if row >= 0:
+            idx  = self._pl_indices()[row]
+            name = Path(self.audio.playlist[idx]).stem
+            if len(name) > 26:
+                name = name[:25] + "…"
+            title = menu.addAction(name)
+            title.setEnabled(False)          # 只当标题用，不可点
+            menu.addSeparator()
+            menu.addAction("从列表移除", lambda: self._remove_index(idx))
+            menu.addAction("在访达中显示", lambda: self._reveal_file(idx))
+            menu.addSeparator()
         menu.addAction("添加文件夹…", self._open_folder)
         act = menu.addAction("清空播放列表", self._clear_playlist)
         act.setEnabled(bool(self.audio.playlist))
         menu.exec(event.globalPos())
+
+    def _reveal_file(self, idx):
+        pl = self.audio.playlist
+        if 0 <= idx < len(pl):
+            QProcess.startDetached("open", ["-R", pl[idx]])
+
+    def _remove_index(self, idx):
+        """从歌单里删掉一首。
+
+        删的正好是正在放的那首时，把播放位置挪到后一首（保持原来的
+        播放状态）；删别的歌时播放不能中断 —— 所以不能简单 set_playlist，
+        那样会把当前索引清成 -1，正在响的歌立刻"变成没有曲目"。
+        """
+        if not (0 <= idx < len(self.audio.playlist)):
+            return
+        cur = self.audio.current_index
+        was_playing = self.audio.playing
+        self.audio.pop_index(idx)          # 内部已按规则调好当前索引
+
+        if not self.audio.playlist:
+            self.audio.stop()
+            self._track_title  = "未播放"
+            self._track_artist = "请打开音乐文件夹"
+            self._cover_pixmap = None
+            self._lrc_lines = []; self._lrc_idx = -1
+            self._btn_play_text = "▶"
+        elif idx == cur:
+            self.audio.play_index(self.audio.current_index, autoplay=was_playing)
+            self._update_track_info()
+            self._btn_play_text = "⏸" if self.audio.playing else "▶"
+        self._pl_follow = True
+        self._save_state()
+        self.update()
 
     def _play_pause(self):
         if not self.audio.playlist: self._open_folder(); return
@@ -2816,6 +2903,25 @@ class CassettePlayer(QWidget):
         win = self.window()
         if win is not None and hasattr(win, 'invalidate_surface'):
             win.invalidate_surface()
+
+    def _shift_lyrics(self, delta_ms):
+        """按 [ / ] 微调歌词时间轴，步长 0.1 秒。
+
+        正数是"让歌词提前出现"（把播放位置往未来看），负数是延后。
+        没有歌词时也允许调，标签会说明，免得用户以为按键坏了。
+        """
+        self._lrc_offset = max(-8000, min(8000, self._lrc_offset + delta_ms))
+        self._settings.setValue("lrc_offset", self._lrc_offset)
+        sec = self._lrc_offset / 1000.0
+        if not self._lrc_lines:
+            self._toast(f"歌词偏移 {sec:+.1f}s（当前无歌词）")
+        else:
+            self._toast(f"歌词偏移 {sec:+.1f}s")
+        # 立刻重算当前行，不用等下一帧的 tick
+        if self._lrc_lines:
+            self._lrc_idx = LrcParser.current_line(
+                self._lrc_lines, self.audio.position() + self._lrc_offset)
+        self.update()
 
     def _toggle_mute(self):
         self.audio.toggle_mute()
@@ -3217,6 +3323,8 @@ class CassettePlayer(QWidget):
         elif k == Qt.Key.Key_C:     self._cycle_color_mode()
         elif k == Qt.Key.Key_V:     self._cycle_viz()
         elif k == Qt.Key.Key_A:     self._toggle_always_on_top()
+        elif k == Qt.Key.Key_BracketLeft:  self._shift_lyrics(-100)   # [ 歌词提前
+        elif k == Qt.Key.Key_BracketRight: self._shift_lyrics(+100)   # ] 歌词延后
         elif k == Qt.Key.Key_Slash: self._focus_search()      # “/” 直接搜
         elif k == Qt.Key.Key_Escape:                          # 收侧边栏 / 退搜索
             if not self._escape():
