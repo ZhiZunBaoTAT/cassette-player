@@ -792,6 +792,13 @@ class CassettePlayer(QWidget):
         # ── 磁头 LED 呼吸 ──
         self._led_phase    = 0.0    # 0~2π，呼吸相位
 
+        # ── 快捷键反馈：右上角闪一下的小标签 ──
+        # 界面上一共有八九个单键快捷键，但按下去没有任何反馈（只有终端里
+        # print 一行），新用户永远不知道自己按对没按对。给每次切换闪一个
+        # 小标签，成本几乎为零，却是"这个键能用"的唯一证据。
+        self._toast_text = ""
+        self._toast_t0   = 0.0
+
         # ── 进度条拖拽气泡 ──
         self._seek_bubble_x = None  # 拖拽中的 x 坐标
         self._seek_bubble_t = None  # 对应时间 ms
@@ -1045,6 +1052,10 @@ class CassettePlayer(QWidget):
 
     _TONE_NAMES = ["浅", "标准", "深"]
 
+    # 可视化编号 → 中文名（快捷键反馈标签用）
+    _VIZ_NAMES = {-1: "关闭", 0: "柱状", 1: "雷达", 2: "波形", 3: "镜像",
+                  4: "粒子", 5: "脉冲", 6: "涟漪"}
+
     def _tint_index(self):
         """当前雾浓度在档位表里的下标；命中不了就取最接近的一档。"""
         vals = [v for v, _ in self._TINT_STEPS]
@@ -1064,6 +1075,9 @@ class CassettePlayer(QWidget):
         sk = SKINS[self._skin_idx]
         if _skin_material(sk) == "wallpaper":
             self._refresh_backdrop(force=True)   # 立刻抓一次当前桌面
+            self._toast(sk['name'])
+        else:
+            self._toast(f"{sk['name']} · {self._TONE_NAMES[self._skin_tone]}")
         print(f"[皮肤] {sk['name']} · {sk['desc']}", flush=True)
         self.update()
 
@@ -1074,12 +1088,15 @@ class CassettePlayer(QWidget):
             _set_skin(self._skin_idx, self._skin_tone)
             self._settings.setValue("skin_tone", self._skin_tone)
             sk = SKINS[self._skin_idx]
+            self._toast(f"{sk['name']} · {self._TONE_NAMES[self._skin_tone]}")
             print(f"[皮肤] {sk['name']} · {self._TONE_NAMES[self._skin_tone]}", flush=True)
             self.update()
             return
         i = (self._tint_index() + 1) % len(self._TINT_STEPS)
         self._body_tint = self._TINT_STEPS[i][0]
         self._settings.setValue("body_tint", self._body_tint)
+        self._toast(f"雾 {i+1}/{len(self._TINT_STEPS)} · "
+                    f"{self._TINT_STEPS[i][1].split('·')[0]}")
         print(f"[机身] {self._TINT_STEPS[i][1]}  (tint={self._body_tint})", flush=True)
         self.update()
 
@@ -1101,6 +1118,9 @@ class CassettePlayer(QWidget):
         sk = SKINS[idx]
         if _skin_material(sk) == "wallpaper":
             self._refresh_backdrop(force=True)
+            self._toast(sk['name'])
+        else:
+            self._toast(f"{sk['name']} · {self._TONE_NAMES[self._skin_tone]}")
         print(f"[皮肤] {sk['name']} · {sk['desc']}", flush=True)
         self.update()
 
@@ -1319,6 +1339,8 @@ class CassettePlayer(QWidget):
         """
         if self.audio.playing or self._transition > 0:
             return False
+        if self._toast_t0 > 0.0 and time.monotonic() - self._toast_t0 < 0.95:
+            return False                    # 提示标签还在淡出
         if self._seeking or self._vol_dragging:
             return False
         target = 1.0 if self._sidebar_open else 0.0
@@ -1434,6 +1456,7 @@ class CassettePlayer(QWidget):
         self._draw_bevels(p, mg, cb, bw, bh, s)
         self._draw_texture(p, mg, cb, bw, bh, s)
         self._draw_label(p, w, h, s, mg, cb)
+        self._draw_toast(p, w, s, mg)
         self._draw_lyrics(p, w, h, s, mg)
 
         reel_r  = int(44 * s)
@@ -1552,6 +1575,54 @@ class CassettePlayer(QWidget):
     # ──────────────────────────────────────────────────────────
     #  标签区
     # ──────────────────────────────────────────────────────────
+
+    def _draw_toast(self, p, w, s, mg):
+        """右上角的状态小标签：换肤、换配色、换可视化时闪 0.95 秒。
+
+        位置放在铭牌右上方的空白处 —— 那里本来就是留白（歌名左对齐，
+        右侧空着），不会挡住任何信息。
+        """
+        if self._toast_t0 <= 0.0:
+            return
+        age = time.monotonic() - self._toast_t0
+        life = 0.95
+        if age > life:
+            self._toast_t0 = 0.0
+            return
+        # 前 0.55s 保持全实，之后线性淡出 —— 直接整块消失太生硬
+        a = 1.0 if age < 0.55 else max(0.0, 1.0 - (age - 0.55) / (life - 0.55))
+
+        txt = self._toast_text
+        f = QFont("Microsoft YaHei", max(9, int(11 * s)))
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(txt)
+        hgt = int(24 * s)
+        pad = int(12 * s)
+        bw_ = tw + pad * 2
+        x2 = w - mg - int(26 * s)
+        x1 = x2 - bw_
+        y1 = mg + int(10 * s) + int(20 * s)
+
+        # 深色药丸 + 亮字，八套皮肤通用。试过按皮肤墨色取值（亮底深底各一套），
+        # 结果炭黑那种"深机身 + 米色铭牌"的组合会取到浅墨 —— 浅药丸压在米色
+        # 铭牌上，只剩一圈细边能看见。铭牌颜色和机身颜色是两回事，别猜。
+        bg = QColor(22, 22, 26, int(226 * a))
+        fg = QColor(247, 247, 250, int(250 * a))
+        p.setPen(QPen(QColor(255, 255, 255, int(64 * a)), max(1.0, 1.0 * s)))
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(x1, y1, bw_, hgt), hgt / 2, hgt / 2)
+        p.setPen(fg)
+        p.drawText(QRectF(x1, y1, bw_, hgt),
+                   Qt.AlignmentFlag.AlignCenter, txt)
+        p.setPen(Qt.PenStyle.NoPen)
+
+    def _toast(self, text):
+        self._toast_text = text
+        self._toast_t0   = time.monotonic()
+        self._wake()            # 暂停时也立刻回到正常帧率，别让标签卡着不动
+        self.update()
 
     def _draw_label(self, p, w, h, s, mg, cb):
         label_y = mg + int(10*s); label_h = int(64*s)
@@ -2576,6 +2647,7 @@ class CassettePlayer(QWidget):
         """按 C：柱子配色在「跟随皮肤」与「频段彩虹」之间切换，并记住选择。"""
         self._color_mode = 1 - getattr(self, "_color_mode", 1)
         self._settings.setValue("color_mode_v2", self._color_mode)
+        self._toast("配色 · 频段彩虹" if self._color_mode else "配色 · 跟随皮肤")
         print(f"[配色] {'频段彩虹' if self._color_mode else '跟随皮肤'}", flush=True)
         self.repaint()
 
@@ -2587,6 +2659,7 @@ class CassettePlayer(QWidget):
         self._particles = []             # 清除粒子位置缓存
         if hasattr(self, '_ptw'):
             del self._ptw                # 强制下次重建粒子
+        self._toast("可视化 · " + self._VIZ_NAMES.get(self._viz_style, "关闭"))
         self.repaint()
         # 透明窗口上 repaint 只更新 backing store，合成 surface 仍缓存旧帧。
         # resize ±1px 强制重建 surface 丢弃缓存——这是之前验证过的清除手段。
@@ -2595,7 +2668,9 @@ class CassettePlayer(QWidget):
             win.invalidate_surface()
 
     def _toggle_mute(self):
-        self.audio.toggle_mute(); self.update()
+        self.audio.toggle_mute()
+        self._toast("已静音" if self.audio.muted else "取消静音")
+        self.update()
 
     def _toggle_sidebar(self):
         self._sidebar_open = not self._sidebar_open
@@ -2680,6 +2755,8 @@ class CassettePlayer(QWidget):
     def _cycle_play_mode(self):
         self.audio.cycle_play_mode()
         self._settings.setValue("play_mode", self.audio.play_mode)
+        self._toast(["播放模式 · 顺序", "播放模式 · 单曲循环",
+                     "播放模式 · 随机"][self.audio.play_mode % 3])
         self.update()
 
     def _update_track_info(self):
