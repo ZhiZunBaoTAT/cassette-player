@@ -720,6 +720,135 @@ class SearchEdit(QLineEdit):
 
 
 # ════════════════════════════════════════════════════════════
+#  macOS 媒体键 / 正在播放
+# ════════════════════════════════════════════════════════════
+
+class MediaSession:
+    """把播放状态交给 macOS 的「正在播放」，并接住键盘上的媒体键。
+
+    为什么值得做：这是个摆在桌面上的物件，想切歌还得先点回窗口，就废掉了
+    它最核心的用法。接上之后 F8/F9、AirPods 双击、控制中心、锁屏都能控制它。
+
+    实现上有两个坑：
+      1. pyobjc 没有 MediaPlayer 框架的静态绑定，得用 objc.loadBundle 动态
+         加载，类名靠字典取。
+      2. MPRemoteCommand 不接受 block 处理器（pyobjc 拿不到 block 签名），
+         但接受 target/action。走 action 时方法必须显式声明返回
+         MPRemoteCommandHandlerStatus，否则抛
+         "Unsupported action method signature" —— 用 @objc.signature(b"q@:@")
+         标一个 NSInteger 返回值就行。
+
+    全程 try/except：没有 pyobjc、系统版本对不上、框架加载失败，都只是失去
+    这个功能，绝不能让播放器起不来。
+    """
+
+    def __init__(self, player):
+        self._player = player
+        self._np   = None      # MPNowPlayingInfoCenter 类
+        self._ok   = False
+        self._target = None    # action 目标，必须持引用，否则被回收
+
+    def install(self):
+        try:
+            import objc
+            from Foundation import NSObject
+        except Exception:
+            return False
+        try:
+            d = {}
+            objc.loadBundle("MediaPlayer", d,
+                            bundle_path="/System/Library/Frameworks/MediaPlayer.framework")
+            CC  = d.get("MPRemoteCommandCenter")
+            NPC = d.get("MPNowPlayingInfoCenter")
+            if CC is None or NPC is None:
+                return False
+
+            player = self._player
+            center = CC.sharedCommandCenter()
+
+            class _Target(NSObject):
+                # q = NSInteger（MPRemoteCommandHandlerStatus），@ = 对象
+                @objc.signature(b"q@:@")
+                def playCmd_(self, event):
+                    player._media_play(); return 0
+
+                @objc.signature(b"q@:@")
+                def pauseCmd_(self, event):
+                    player._media_pause(); return 0
+
+                @objc.signature(b"q@:@")
+                def toggleCmd_(self, event):
+                    player._play_pause(); return 0
+
+                @objc.signature(b"q@:@")
+                def nextCmd_(self, event):
+                    player._next(); return 0
+
+                @objc.signature(b"q@:@")
+                def prevCmd_(self, event):
+                    player._prev(); return 0
+
+                @objc.signature(b"q@:@")
+                def seekCmd_(self, event):
+                    try:
+                        player.audio.seek(int(event.positionTime() * 1000))
+                    except Exception:
+                        pass
+                    return 0
+
+            t = _Target.alloc().init()
+            self._target = t
+            for cmd, sel in (
+                (center.playCommand(),                  b"playCmd:"),
+                (center.pauseCommand(),                 b"pauseCmd:"),
+                (center.togglePlayPauseCommand(),       b"toggleCmd:"),
+                (center.nextTrackCommand(),             b"nextCmd:"),
+                (center.previousTrackCommand(),         b"prevCmd:"),
+                (center.changePlaybackPositionCommand(), b"seekCmd:"),
+            ):
+                try:
+                    cmd.addTarget_action_(t, sel)
+                    cmd.setEnabled_(True)
+                except Exception as e:
+                    print(f"[媒体键] 注册失败 {sel}: {e}", flush=True)
+
+            self._np = NPC
+            self._ok = True
+            return True
+        except Exception as e:
+            print(f"[媒体键] 未启用: {e}", flush=True)
+            return False
+
+    def sync(self):
+        """把当前曲目/进度/播放状态推给系统。只在状态变化时调用，别每帧调。"""
+        if not self._ok or self._np is None:
+            return
+        p = self._player
+        try:
+            dur = p.audio.duration() / 1000.0
+            info = {
+                "title":  p._track_title or "未播放",
+                "artist": p._track_artist or "",
+                "MPMediaItemPropertyPlaybackDuration": max(0.0, float(dur)),
+                "MPNowPlayingInfoPropertyElapsedPlaybackTime":
+                    max(0.0, p.audio.position() / 1000.0),
+                "MPNowPlayingInfoPropertyPlaybackRate":
+                    1.0 if p.audio.playing else 0.0,
+            }
+            self._np.defaultCenter().setNowPlayingInfo_(info)
+        except Exception:
+            pass
+
+    def clear(self):
+        if not self._ok or self._np is None:
+            return
+        try:
+            self._np.defaultCenter().setNowPlayingInfo_(None)
+        except Exception:
+            pass
+
+
+# ════════════════════════════════════════════════════════════
 #  磁带播放器主控件
 # ════════════════════════════════════════════════════════════
 
@@ -732,6 +861,8 @@ class CassettePlayer(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.audio = AudioEngine(self)
         self.audio._auto_next_cb = self._auto_next
+        # 系统媒体键 / 正在播放（装不上就只是没有这个功能）
+        self._media = MediaSession(self)
 
         self._settings = QSettings("CassettePlayer", "CassettePlayer")
         # 音量也记住。之前写死 0.8，每天开机第一次放歌都被 80% 的音量吓一跳。
@@ -2619,7 +2750,26 @@ class CassettePlayer(QWidget):
         else:
             self.audio.toggle()
         self._btn_play_text = "⏸" if self.audio.playing else "▶"
+        self._media.sync()
         self.update()
+
+    # ── 系统媒体键的回调：只做"让它播/让它停"，不反转状态 ──
+    def _media_play(self):
+        if self.audio.playing:
+            return
+        if self.audio.current_index < 0 and self.audio.playlist:
+            self.audio.play_index(0); self._update_track_info()
+        else:
+            self.audio.toggle()
+        self._btn_play_text = "⏸"
+        self._media.sync(); self.update()
+
+    def _media_pause(self):
+        if not self.audio.playing:
+            return
+        self.audio.toggle()
+        self._btn_play_text = "▶"
+        self._media.sync(); self.update()
 
     def _next(self):
         if self.audio.playlist:
@@ -2671,6 +2821,12 @@ class CassettePlayer(QWidget):
         self.audio.toggle_mute()
         self._toast("已静音" if self.audio.muted else "取消静音")
         self.update()
+
+    def _toggle_always_on_top(self):
+        """按 A：让窗口浮在最上层 / 回到普通层。"""
+        win = self.window()
+        if hasattr(win, "toggle_always_on_top"):
+            win.toggle_always_on_top()
 
     def _toggle_sidebar(self):
         self._sidebar_open = not self._sidebar_open
@@ -2769,6 +2925,7 @@ class CassettePlayer(QWidget):
             self._lrc_lines    = LrcParser.load(path)
             self._lrc_idx      = -1
             self._save_state()
+            self._media.sync()      # 让系统那边的歌名跟着换
 
     def _save_state(self):
         """把整份歌单 + 当前曲目写进配置。
@@ -2849,6 +3006,7 @@ class CassettePlayer(QWidget):
             frac = max(0.0,min(1.0,(pos.x()-self._progress_rect.x())/self._progress_rect.width()))
             ms   = int(self.audio.duration()*frac)
             self.audio.seek(ms)
+            self._media.sync()
             self._seek_bubble_x = pos.x(); self._seek_bubble_t = ms
             return
 
@@ -3058,6 +3216,7 @@ class CassettePlayer(QWidget):
         elif k == Qt.Key.Key_R:     self._cycle_play_mode()
         elif k == Qt.Key.Key_C:     self._cycle_color_mode()
         elif k == Qt.Key.Key_V:     self._cycle_viz()
+        elif k == Qt.Key.Key_A:     self._toggle_always_on_top()
         elif k == Qt.Key.Key_Slash: self._focus_search()      # “/” 直接搜
         elif k == Qt.Key.Key_Escape:                          # 收侧边栏 / 退搜索
             if not self._escape():
@@ -3085,6 +3244,10 @@ class CassettePlayer(QWidget):
         self._save_volume()
         self.audio.stop()
         self._anim_timer.stop()
+        try:
+            self._media.clear()      # 退出后别在控制中心留一张死封面
+        except Exception:
+            pass
 
     def closeEvent(self, event):
         self.shutdown(); event.accept()
@@ -3120,6 +3283,7 @@ class MainWindow(QMainWindow):
         self.setWindowOpacity(1.0)
         self._appkit_layers = None   # (effectView, overlayView) 引用，防重复安装
         self._surf_invalidating = False  # 防止 surface 重建时递归
+        self._always_on_top = bool(self._settings.value("always_on_top", False, type=bool))
         # 位置必须在这里恢复：setWindowFlags 会把窗口几何重置一遍，
         # 放在它之前恢复等于白恢复。
         self._restore_geometry()
@@ -3193,8 +3357,44 @@ class MainWindow(QMainWindow):
         # （见 paintEvent）。原生模糊层是双影的来源，拿掉它换掉整条路径。
         super().showEvent(event)
         self._configure_native_transparency()
+        self._apply_window_level()
+        # 媒体键 / 正在播放只装一次（重复装会重复注册 action，按一次跳两首）
+        if not getattr(self, "_media_installed", False):
+            self._media_installed = True
+            if self.player._media.install():
+                self.player._media.sync()
         # 启动就把焦点交给播放器，否则第一下空格永远没反应
         self.player.setFocus()
+
+    def _apply_window_level(self):
+        """置顶开/关。用 NSWindow 的 level 直接改，不动 Qt 的 windowFlags。
+
+        用 setWindowFlag(WindowStaysOnTopHint) 也能做，但那会重建 NSWindow：
+        窗口先消失再出现、位置和焦点都可能丢，对一个摆在桌面上的物件来说
+        太粗鲁。setLevel 只是改一个整数。
+        """
+        level = 3 if self._always_on_top else 0   # 3 = NSFloatingWindowLevel
+        try:
+            import objc
+            from ctypes import c_void_p
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            win = view.window()
+            if win is not None:
+                win.setLevel_(level)
+                return True
+        except Exception as e:
+            print(f"[置顶] 设置失败: {e}", flush=True)
+        # 没有 pyobjc 时的退路：走 Qt 的窗口标志（会重建窗口，聊胜于无）
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._always_on_top)
+        self.show()
+        return False
+
+    def toggle_always_on_top(self):
+        self._always_on_top = not self._always_on_top
+        self._settings.setValue("always_on_top", self._always_on_top)
+        self._apply_window_level()
+        self.player._toast("置顶 · 开" if self._always_on_top else "置顶 · 关")
+        return self._always_on_top
 
     def keyPressEvent(self, event):
         """兜底：焦点不在播放器上时（点过按钮、clearFocus 之后）把按键转给它。
