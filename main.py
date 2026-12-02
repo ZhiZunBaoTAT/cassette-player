@@ -624,12 +624,19 @@ class AudioEngine:
                     added += 1
         return added
 
-    def play_index(self, idx):
+    def play_index(self, idx, autoplay=True):
+        """切到第 idx 首。
+
+        autoplay=False 只装载不发声：启动恢复"上次听到哪儿"时用得上 ——
+        以前每次打开应用都会立刻开始放歌，一开机就外放，很冒犯。
+        """
         if 0 <= idx < len(self._playlist):
             path = self._playlist[idx]
             self._player.setSource(QUrl.fromLocalFile(path))
-            self._player.play()
-            self._playing = True; self._index = idx
+            if autoplay:
+                self._player.play()
+            self._playing = autoplay
+            self._index = idx
             if not self._decoder.is_current(path):
                 self._decoder.load_async(path)
             return True
@@ -727,6 +734,11 @@ class CassettePlayer(QWidget):
         self.audio._auto_next_cb = self._auto_next
 
         self._settings = QSettings("CassettePlayer", "CassettePlayer")
+        # 音量也记住。之前写死 0.8，每天开机第一次放歌都被 80% 的音量吓一跳。
+        try:
+            self.audio.set_volume(float(self._settings.value("volume", 0.8)))
+        except (TypeError, ValueError):
+            self.audio.set_volume(0.8)
         # 机身的"实"度：越大越实、壁纸越淡（按 T 键循环切换并记住）
         self._body_tint = int(self._settings.value("body_tint", BODY_TINT_ALPHA))
         # 皮肤：P 换色相、T 换明度，两者正交，都记住选择
@@ -827,6 +839,7 @@ class CassettePlayer(QWidget):
         # ── 帧率自适应 ──
         self._tick_interval  = 30    # ms，动态调整
         self._tick_slow_count = 0    # 连续慢帧计数
+        self._IDLE_INTERVAL  = 100   # ms，画面静止时的"省电帧率"
 
         # ── 频谱可视化方法表（预建，避免每帧创建列表）──
         self._viz_methods = [
@@ -839,12 +852,17 @@ class CassettePlayer(QWidget):
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start(self._tick_interval)
+        # 暂停降帧后，一按播放最多要等 100ms 才恢复 30fps —— 手感上就是
+        # "按下去愣了一下"。所以状态一变就立刻把帧率提回来。
+        self.audio._player.playbackStateChanged.connect(lambda _s: self._wake())
 
         self._setup_ui()
         self._restore_state()
 
     def _setup_ui(self):
-        self.setMinimumSize(500, 320)
+        # 高宽必须同比例：MainWindow 会把窗口钉在 680:420，这里若还留 320，
+        # 最小宽度 500 时算出的 309 会被这层卡住，比例锁定就永远收敛不了。
+        self.setMinimumSize(500, round(500 * 420 / 680))
         self.setMouseTracking(True)
         self.setAcceptDrops(True)          # 接收拖入的音频文件/文件夹
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -1131,6 +1149,21 @@ class CassettePlayer(QWidget):
             self._reel_speed = max(1.0, self._reel_speed * 0.85)
             self._title_slide_x = max(0.0, self._title_slide_x - 4)
 
+        # ── 磁带音符：推进与淘汰 ──
+        # 这一段必须在**暂停时也跑**。它原来躺在上面的 playing 分支里，
+        # 一按暂停音符就冻在半空中，一直挂到下次播放 —— 屏幕上几颗不动的
+        # 音符，看着像卡死了。暂停后让它们快速淡掉（life 掉得快 8 倍），
+        # 半秒内清空，别拖住降帧。
+        for note in self._tape_notes:
+            if playing:
+                note['x']     += note['vx']
+                note['phase'] += 0.18
+                note['life']  -= 0.006
+            else:
+                note['life']  -= 0.05
+        self._tape_notes = [n for n in self._tape_notes
+                            if n['life'] > 0 and n['x'] < 1.05]
+
         # ── 磁带轮旋转 ──
         if playing or in_transition:
             base   = 3.0 * self._reel_speed
@@ -1147,14 +1180,8 @@ class CassettePlayer(QWidget):
             if self._beat_cooldown > 0: self._beat_cooldown -= 1
             self._prev_bass = bass
 
-            # ── 磁带音符粒子：沿贝塞尔弧线从左蹦跳到右 ──
+            # ── 磁带音符生成 ──
             note_chars = ['♪', '♫', '♩', '♬']
-            for note in self._tape_notes:
-                note['x']    += note['vx']
-                note['phase'] += 0.18
-                note['life']  -= 0.006
-            self._tape_notes = [n for n in self._tape_notes
-                                if n['life'] > 0 and n['x'] < 1.05]
             # 节拍强拍时生成
             if self._beat_boost > 1.5 and len(self._tape_notes) < 15:
                 for _ in range(random.randint(2, 4)):
@@ -1189,6 +1216,9 @@ class CassettePlayer(QWidget):
         else:
             # 暂停：轮速逐渐衰减
             self._reel_speed = max(0.0, self._reel_speed * 0.88)
+            # 节拍增益也要衰减。它原来只在播放分支里 *0.6，暂停后就永远停在
+            # 最后那个值上，`_is_visually_idle` 于是永远认为"还在动"。
+            self._beat_boost *= 0.6
 
         # ── 频谱 ──
         if playing:
@@ -1206,7 +1236,9 @@ class CassettePlayer(QWidget):
 
         # 平滑按真实时间算，不按帧数：帧率会在 30~50ms 之间自适应浮动，
         # 写死"每帧 0.18"会让手感跟着电脑负载变 —— 负载高时整体变钝。
-        _dt = max(0.3, min(2.2, self._tick_interval / 33.0))
+        # 基准取定时器的**实际**间隔（暂停时会掉到 100ms），否则暂停降帧后
+        # 一切按"帧"推进的动画（LED 呼吸、色相漂移）会跟着慢三倍。
+        _dt = max(0.3, min(4.0, self._anim_timer.interval() / 33.0))
         for i in range(self._bar_count):
             cur = self._bars[i]; tgt = self._bar_targets[i]
             # 上升快、回落慢：鼓点要立刻立起来，但要慢慢沉下去才有余韵。
@@ -1230,10 +1262,10 @@ class CassettePlayer(QWidget):
         _avg = sum(self._bars) / max(1, self._bar_count)
         self._breath += (_avg - self._breath) * (1.0 - (1.0 - 0.10) ** _dt)
 
-        self._hue_offset = (self._hue_offset + 0.003) % 1.0
+        self._hue_offset = (self._hue_offset + 0.003 * _dt) % 1.0
 
         # ── LED 呼吸相位 ──
-        self._led_phase = (self._led_phase + 0.12) % (2 * math.pi)
+        self._led_phase = (self._led_phase + 0.12 * _dt) % (2 * math.pi)
 
         # ── 歌词更新 ──
         if self._lrc_lines:
@@ -1251,21 +1283,68 @@ class CassettePlayer(QWidget):
         # update() 在 resize 期间会被合并为部分区域更新，导致旧帧像素残留（残影）。
         self.repaint()
 
-        # ── 帧率自适应 ──
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        if elapsed_ms > self._tick_interval * 0.8:
-            self._tick_slow_count += 1
-            if self._tick_slow_count >= 5:
-                new_interval = min(50, self._tick_interval + 5)
-                if new_interval != self._tick_interval:
-                    self._tick_interval = new_interval
-                    self._anim_timer.setInterval(new_interval)
-                self._tick_slow_count = 0
+        # ── 帧率 ──
+        # 画面完全静止时（暂停、柱子弹回、动画收敛完）降到 10fps：
+        # 这是个要开一整天的桌面物件，暂停时还在 28fps 全窗口重绘，
+        # 纯粹白烧电、白发热。LED 呼吸这类慢动作 10fps 完全看不出差别。
+        if self._is_visually_idle():
+            want = self._IDLE_INTERVAL
         else:
-            self._tick_slow_count = 0
-            if self._tick_interval > 30:
-                self._tick_interval = max(30, self._tick_interval - 1)
+            # 播放 / 动画进行中：按实际耗时自适应，慢就降帧保流畅
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            if elapsed_ms > self._tick_interval * 0.8:
+                self._tick_slow_count += 1
+                if self._tick_slow_count >= 5:
+                    self._tick_interval = min(50, self._tick_interval + 5)
+                    self._tick_slow_count = 0
+            else:
+                self._tick_slow_count = 0
+                if self._tick_interval > 30:
+                    self._tick_interval = max(30, self._tick_interval - 1)
+            want = self._tick_interval
+        if self._anim_timer.interval() != want:
+            self._anim_timer.setInterval(want)
+
+    def _wake(self):
+        """立刻从省电帧率回到正常帧率（播放开始、拖动进度等）。"""
+        if getattr(self, "_anim_timer", None) is not None:
+            if self._anim_timer.interval() != self._tick_interval:
                 self._anim_timer.setInterval(self._tick_interval)
+
+    def _is_visually_idle(self):
+        """画面是否已经静止到"再画也是同一张"。
+
+        判断放得很保守：只要还有任何一件事在动就返回 False。宁可多画几帧，
+        也不能在动画中途掉到 10fps —— 那会看到明显的卡顿。
+        """
+        if self.audio.playing or self._transition > 0:
+            return False
+        if self._seeking or self._vol_dragging:
+            return False
+        target = 1.0 if self._sidebar_open else 0.0
+        if abs(self._sidebar_frac - target) > 0.01:
+            return False
+        if self._slack < 0.995:                 # 磁带还在松弛
+            return False
+        if self._tape_notes:                    # 音符还在飞
+            return False
+        if self._viz_style == 4:
+            # 粒子视图里 _particles 是常驻列表（长度固定 40），不能拿"非空"
+            # 当"还在动"，得看它们有没有真的落到目标高度。
+            if any(abs(pt['y'] - pt['ty']) > 0.4 for pt in self._particles):
+                return False
+        if self._beat_boost > 0.05:
+            return False
+        # 柱子还在往 0.02 回落：等它们真的落定再降帧，
+        # 否则暂停瞬间的画面会以 10fps 慢慢塌下去。
+        for b, t in zip(self._bars, self._bar_targets):
+            if abs(b - t) > 0.004:
+                return False
+        # 柱顶的峰值细线还在往下坠，同样是"还在动"
+        for pk, b in zip(self._peaks, self._bars):
+            if pk - b > 0.02:
+                return False
+        return True
 
     def _random_bars(self):
         n = self._bar_count
@@ -2645,9 +2724,10 @@ class CassettePlayer(QWidget):
         if paths:
             self.audio.set_playlist(paths)
             idx = self._settings.value("last_index", 0, type=int)
-            self.audio.play_index(min(max(idx, 0), len(paths) - 1))
+            # 只恢复"听到哪儿"，不自动开声
+            self.audio.play_index(min(max(idx, 0), len(paths) - 1), autoplay=False)
             self._update_track_info()
-            self._btn_play_text = "⏸"; self.update(); return
+            self._btn_play_text = "▶"; self.update(); return
         self._track_title = "未播放"; self._track_artist = "请打开音乐文件夹"
 
     # ════════════════════════════════════════════════════════
@@ -2723,7 +2803,14 @@ class CassettePlayer(QWidget):
         if not self._vol_bar_rect: return
         r    = self._vol_bar_rect
         frac = 1.0 - max(0.0, min(1.0,(pos.y()-r.y())/r.height()))
-        self.audio.set_volume(frac); self.update()
+        self.audio.set_volume(frac); self._save_volume(); self.update()
+
+    def _save_volume(self):
+        try:
+            # volume 是 property，不是方法 —— 别写成 volume()
+            self._settings.setValue("volume", round(float(self.audio.volume), 3))
+        except Exception:
+            pass
 
     def mouseMoveEvent(self, event):
         pos = event.position()
@@ -2747,7 +2834,9 @@ class CassettePlayer(QWidget):
             mw,mh = self._resize_min.width(), self._resize_min.height()
             ow,oh = g.width(), g.height()
             c     = self._resize_corner
-            ratio = getattr(self,'_resize_ratio',680/420)
+            # 固定比例，不沿用拖动开始时的当前比例：否则第一版只要是被
+            # 程序或旧配置带歪过一次，之后怎么拖都歪着走。
+            ratio = 680 / 420
 
             # 原始目标尺寸（未钳位）
             raw_w = ow + (d.x() if c in (1,3) else -d.x())
@@ -2901,13 +2990,27 @@ class CassettePlayer(QWidget):
                                     & Qt.KeyboardModifier.ControlModifier):
             self._focus_search()                              # Cmd+F
         elif k == Qt.Key.Key_Up:
-            self.audio.set_volume(min(1.0,self.audio.volume+0.05)); self.update()
+            self.audio.set_volume(min(1.0,self.audio.volume+0.05))
+            self._save_volume(); self.update()
         elif k == Qt.Key.Key_Down:
-            self.audio.set_volume(max(0.0,self.audio.volume-0.05)); self.update()
+            self.audio.set_volume(max(0.0,self.audio.volume-0.05))
+            self._save_volume(); self.update()
+
+    def shutdown(self):
+        """退出前的收尾。
+
+        注意：这段代码原来写在 CassettePlayer.closeEvent 里，但中央控件
+        根本收不到窗口的 closeEvent —— 也就是说**它从来没执行过**。歌单能
+        留在配置里，是因为切歌时顺手存了一次，不是靠这里。现在由
+        MainWindow.closeEvent 显式调用。
+        """
+        self._save_state()
+        self._save_volume()
+        self.audio.stop()
+        self._anim_timer.stop()
 
     def closeEvent(self, event):
-        self._save_state(); self.audio.stop()
-        self._anim_timer.stop(); event.accept()
+        self.shutdown(); event.accept()
 
 
 # ════════════════════════════════════════════════════════════
@@ -2915,9 +3018,21 @@ class CassettePlayer(QWidget):
 # ════════════════════════════════════════════════════════════
 
 class MainWindow(QMainWindow):
+    # 机身是 680×420 的固定版式：所有内部尺寸都按 w/680 这一个比例缩放，
+    # 宽度和高度却是各自独立的。只要窗口被拉成别的比例，竖向空间先不够用
+    # （进度条挤进磁带窗、时间码压住卷盘），反过来又会剩一大片死白。
+    # 与其去做"任意比例下的响应式重排"——那要重写整套布局——不如把窗口
+    # 钉在这个比例上：它本来就是个摆在桌面上的物件，不该被拉成各种形状。
+    ASPECT_W, ASPECT_H = 680, 420
+    MIN_W = 500
+
     def __init__(self):
         super().__init__()
-        self.resize(680, 420); self.setMinimumSize(500, 320)
+        self._settings = QSettings("CassettePlayer", "CassettePlayer")
+        self._ratio_guard = False       # 防止 resizeEvent 里的自我修正递归
+        self.setMinimumSize(self.MIN_W,
+                            round(self.MIN_W * self.ASPECT_H / self.ASPECT_W))
+        self.resize(680, 420)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
@@ -2928,15 +3043,65 @@ class MainWindow(QMainWindow):
         self.setWindowOpacity(1.0)
         self._appkit_layers = None   # (effectView, overlayView) 引用，防重复安装
         self._surf_invalidating = False  # 防止 surface 重建时递归
+        # 位置必须在这里恢复：setWindowFlags 会把窗口几何重置一遍，
+        # 放在它之前恢复等于白恢复。
+        self._restore_geometry()
         self.player = CassettePlayer()
         self.setCentralWidget(self.player)
         self._updateMask()
 
+    def _restore_geometry(self):
+        """恢复上次的窗口位置与大小。
+
+        README 里一直写着"大小与设置会被记住"，但之前只实现了皮肤/歌单那几项，
+        窗口每次启动都回到 680×420 的原点 —— 写了没做到，比不写更伤信任。
+        """
+        raw = self._settings.value("win_geometry")
+        if raw is None:
+            return
+        try:
+            self.restoreGeometry(raw)
+        except Exception as e:
+            print(f"[窗口] 几何恢复失败，用默认尺寸: {e}", flush=True)
+            return
+        # 外接屏拔掉后，上次的位置可能落在已经不存在的屏幕外 —— 那样窗口
+        # 就"消失"了。检查一下中心点是否还落在某块屏幕上，不在就回默认。
+        from PyQt6.QtGui import QGuiApplication
+        c = self.geometry().center()
+        for scr in QGuiApplication.screens():
+            if scr.availableGeometry().contains(c):
+                return
+        self.move(120, 120)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        # 先纠比例，纠完的那次 resize 会再进来一遍做下面的收尾
+        if self._lock_aspect():
+            return
         self._updateMask()
         self._sync_appkit_frames()
         self.player._refresh_backdrop(force=True)
+
+    def _lock_aspect(self):
+        """把窗口钉回 680:420。返回 True 表示刚刚改过尺寸，本次事件作废。
+
+        只做"高度跟着宽度走"这一件事。反过来（高度变、宽度跟）不行：
+        用户拖的是右下角，宽高同时变，按宽度收敛最直观。
+        """
+        if self._ratio_guard:
+            return False
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return False
+        target_h = max(1, round(w * self.ASPECT_H / self.ASPECT_W))
+        if abs(h - target_h) <= 1:
+            return False
+        self._ratio_guard = True
+        try:
+            self.resize(w, target_h)
+        finally:
+            self._ratio_guard = False
+        return True
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -2964,6 +3129,16 @@ class MainWindow(QMainWindow):
             super().keyPressEvent(event)
             return
         self.player.keyPressEvent(event)
+
+    def closeEvent(self, event):
+        """窗口关闭的唯一出口：存几何 + 让播放器收尾。
+
+        中央控件的 closeEvent 不会被转发到这里，所以两边必须各自写。
+        """
+        self._settings.setValue("win_geometry", self.saveGeometry())
+        self._settings.sync()
+        self.player.shutdown()
+        super().closeEvent(event)
 
     def changeEvent(self, event):
         """窗口从后台切回时，强制刷新 NSWindow layer + 重绘 widget。
